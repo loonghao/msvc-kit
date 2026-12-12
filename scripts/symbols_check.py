@@ -392,6 +392,11 @@ def _dbi_header(dbi_bytes):
 def _parse_modinfo(dbi_bytes, header):
     """Parse variable-length MODI entries from the DBI ModInfo substream.
 
+    Record length follows LLVM DbiModuleDescriptor::getRecordLength():
+    ``alignTo(sizeof(ModuleInfoHeader) + len(module_name)+1 + len(obj_name)+1, 4)``
+    where alignment is relative to the record start, not the absolute stream
+    offset. Getting this wrong silently misreads every following module.
+
     Raises ValueError on a malformed/truncated record sequence so a broken DBI
     stream cannot degrade into zero modules and an OK verdict.
     """
@@ -417,17 +422,16 @@ def _parse_modinfo(dbi_bytes, header):
         if nul2 < 0:
             raise ValueError(f"unterminated MODI object name at DBI offset {nul1 + 1}")
         name = dbi_bytes[q:nul1].decode("utf-8", "replace")
-        aligned = (nul2 + 2 + 3) & ~3  # two NUL strings, padded to 4 bytes
-        # Real rustc/MSVC PDBs end the last MODI record mid-padding: the declared
-        # ModInfo substream size excludes up to 4 bytes of alignment padding.
-        # Permit that only for the final record, and never beyond the DBI stream.
-        if aligned > end:
-            if aligned - end > 4 or aligned > len(dbi_bytes):
+        record_len = (nul2 + 1 - p + 3) & ~3  # relative to this record's start
+        aligned_end_abs = p + record_len
+        if aligned_end_abs > end:
+            # Real rustc/MSVC PDBs may omit the final record's trailing padding
+            # from the declared substream size; allow up to 4 bytes of that.
+            if aligned_end_abs - end > 4 or aligned_end_abs > len(dbi_bytes):
                 raise ValueError(f"MODI record at DBI offset {p} overruns ModInfo substream")
             aligned_end = True
         else:
             aligned_end = False
-        q = aligned
         modules.append({
             "name": name,
             "module_sym_stream": module_sym_stream,
@@ -437,7 +441,7 @@ def _parse_modinfo(dbi_bytes, header):
         })
         if aligned_end:
             break
-        p = q
+        p = aligned_end_abs
     return modules
 
 
