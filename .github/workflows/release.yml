@@ -191,7 +191,7 @@ jobs:
           CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: 'packed'
         run: python scripts/release.py build --tag "$env:RELEASE_TAG"
 
-      - name: Verify and stage EXE + detached PDB
+      - name: Verify complete EXE/PDB identity and PDB contents
         shell: pwsh
         env:
           RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || needs.check-tag.outputs.tag_name }}
@@ -200,11 +200,14 @@ jobs:
           $exe = 'target/release/msvc-kit.exe'
           if (-not (Test-Path $exe)) { throw "missing release EXE: $exe" }
 
-          # Read and validate the PDB filename from the EXE's RSDS record. The
-          # verifier rejects path traversal and explicit filenames that differ
-          # from the recorded basename; no assumed `msvc_kit.pdb` fallback.
+          # The verifier rejects path traversal and explicit filenames that
+          # differ from the RSDS-recorded basename; no assumed fallback.
+          # GITHUB_WORKSPACE is the real checkout root: a verified function /
+          # source-line mapping must belong to this project's src tree.
           $PSNativeCommandUseErrorActionPreference = $false
-          python scripts/symbols_check.py --exe $exe --json "$env:RUNNER_TEMP/symbols-report.json"
+          python scripts/symbols_check.py --exe $exe `
+            --source-root "$env:GITHUB_WORKSPACE" `
+            --json "$env:RUNNER_TEMP/symbols-report.json"
           $symbolsExit = $LASTEXITCODE
           if ($symbolsExit -ne 0) {
             throw "Detached PDB verification failed (symbols_check exit $symbolsExit); refusing to publish Release artifacts"
@@ -215,11 +218,64 @@ jobs:
           if (-not $pdb -or -not $pdbName) { throw 'PDB report is missing verified pdb/expected_pdb_name' }
           if (-not (Test-Path $pdb)) { throw "missing Release PDB: $pdb (debug symbols were not generated)" }
           if ((Get-Item $pdb).Length -le 0) { throw "Release PDB is empty: $pdb" }
+          if (-not $report.identity_match.complete_match) { throw 'incomplete EXE/PDB identity match' }
+          if ($report.module_count -le 0 -or $report.function_symbols -le 0 `
+              -or $report.verified_project_source_mappings -le 0) {
+            throw "mandatory PDB content checks did not verify real project symbols"
+          }
 
           $tag = $env:RELEASE_TAG
           if (-not $tag) { throw 'RELEASE_TAG is empty' }
           $commit = git rev-parse HEAD
           rustc -Vv | Out-File -FilePath "$env:RUNNER_TEMP/rustc-version.txt" -Encoding utf8
+
+      - name: Independently inspect PDB with LLVM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $report = Get-Content "$env:RUNNER_TEMP/symbols-report.json" -Raw -Encoding utf8 | ConvertFrom-Json
+          $pdb = $report.pdb
+          # Independent PDB reader: llvm-pdbutil ships with the toolchain on
+          # windows-latest. It must enumerate modules, symbols and source files
+          # from the same PDB the custom checker verified.
+          $pdbutil = (Get-Command llvm-pdbutil -ErrorAction SilentlyContinue).Source
+          if (-not $pdbutil) {
+            $candidate = 'C:\Program Files\LLVM\bin\llvm-pdbutil.exe'
+            if (Test-Path $candidate) { $pdbutil = $candidate }
+          }
+          if (-not $pdbutil) { throw 'llvm-pdbutil is required for independent PDB verification' }
+          $dumpDir = Join-Path $env:RUNNER_TEMP 'llvm-pdb'
+          New-Item -ItemType Directory -Force -Path $dumpDir | Out-Null
+          & $pdbutil dump --summary --modules --symbols $pdb *> (Join-Path $dumpDir 'summary.txt')
+          if ($LASTEXITCODE -ne 0) { throw "llvm-pdbutil summary dump failed ($LASTEXITCODE)" }
+          & $pdbutil dump -l --files $pdb *> (Join-Path $dumpDir 'lines.txt')
+          if ($LASTEXITCODE -ne 0) { throw "llvm-pdbutil line dump failed ($LASTEXITCODE)" }
+          $summary = Get-Content (Join-Path $dumpDir 'summary.txt') -Raw -Encoding utf8
+          $lines = Get-Content (Join-Path $dumpDir 'lines.txt') -Raw -Encoding utf8
+          if ($summary -notmatch 'Modules|modules') { throw 'llvm-pdbutil did not enumerate modules' }
+          if ($summary -notmatch 'Publics|Symbols|symbols') { throw 'llvm-pdbutil did not enumerate symbols' }
+          if ($lines -notmatch 'src\\|\.rs') { throw 'llvm-pdbutil found no source/line records' }
+          $projectPath = $report.diagnostic.sample_project_source_mappings[0].source
+          $normalizedLines = $lines.Replace('\', '/')
+          $normalizedProjectPath = ($projectPath -replace '\\', '/')
+          if (-not $projectPath -or -not $normalizedLines.Contains($normalizedProjectPath)) {
+            throw "llvm-pdbutil line dump does not contain the verified project source: $projectPath"
+          }
+          Write-Host "LLVM independently confirmed modules, symbols and source lines; e.g. $projectPath"
+
+      - name: Generate manifest and stage detached symbols
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || needs.check-tag.outputs.tag_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $report = Get-Content "$env:RUNNER_TEMP/symbols-report.json" -Raw -Encoding utf8 | ConvertFrom-Json
+          $pdb = $report.pdb
+          $pdbName = $report.expected_pdb_name
+          $tag = $env:RELEASE_TAG
+          if (-not $tag) { throw 'RELEASE_TAG is empty' }
+          $commit = git rev-parse HEAD
+          $exe = 'target/release/msvc-kit.exe'
 
           $stage = Join-Path $env:RUNNER_TEMP 'symbols'
           New-Item -ItemType Directory -Force -Path $stage | Out-Null

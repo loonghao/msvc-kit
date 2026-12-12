@@ -21,19 +21,30 @@ Mandatory verification stages (all must succeed):
     4. Verify GUID and Age both match the EXE's RSDS record.
     5. Parse the TPI stream (stream 2) header and record sequence.
     6. Verify the TPI record count meets --min-tpi-records.
-    7. Return success.
+    7. Parse the DBI stream header and ModInfo/FileInfo substreams.
+    8. Require at least one valid module with an associated symbol stream.
+    9. Require at least one procedure/function symbol.
+    10. Require valid C13 source-line subsections.
+    11. Require at least one function-to-source-line mapping.
+    12. Require at least one mapping into the checked-out msvc-kit source tree
+        (when --source-root is supplied).
+    13. Return success.
 
 Any failure in a mandatory stage returns a non-zero exit code and writes a
-verdict into the JSON report. Diagnostics (source path scan, DBI/module walk,
+verdict into the JSON report. Supplementary diagnostics (source path scan,
 file size warnings) are optional: their failures produce warnings and never
 erase a successful mandatory result or bypass a mandatory check.
 
 Verdicts (exit codes):
-    0  ok                     -- mandatory verification passed
+    0  ok                     -- all mandatory verification passed
     1  input/malformed        -- missing/unreadable input, malformed PE/MSF/PDB
     2  identity_mismatch      -- GUID and/or Age do not match
     3  insufficient_symbols   -- TPI record count below configured minimum
     4  pdb_name_mismatch      -- staged PDB basename does not match RSDS record
+    5  invalid_dbi            -- DBI stream absent/malformed or no valid modules
+    6  no_function_symbols    -- no procedure symbols found
+    7  no_source_lines        -- no C13 line info or function/line mapping
+    8  no_project_mapping     -- no verified mapping into the project source tree
 
 Do not use file size or source-path count as a fallback for mandatory identity
 verification. Run with `python -I` when the file sits in an untrusted directory.
@@ -67,6 +78,10 @@ EXIT_INPUT = 1
 EXIT_IDENTITY = 2
 EXIT_STUB = 3
 EXIT_PDB_NAME = 4
+EXIT_DBI = 5
+EXIT_NO_FUNCTIONS = 6
+EXIT_NO_LINES = 7
+EXIT_NO_PROJECT_MAPPING = 8
 
 
 class SymbolCheckError(Exception):
@@ -298,51 +313,6 @@ def tpi_record_count(pdb_path, streams=None, page_size=None):
     return count_records(tpi_bytes[header_size:])
 
 
-def _dbi_header(dbi_bytes):
-    """Return DBI stream indices needed for symbol diagnostics.
-
-    PDB 7.00 DBI stream header layout (confirmed against LLVM DbiStream.h,
-    pdbparse DBI.py and rustc-generated PDBs on this machine):
-
-       0  i32 VersionSignature (-1)
-       4  u32 VersionHeader
-       8  i32 Age
-      12  u16 GlobalStreamIndex
-      14  u16 BuildNumber
-      16  u16 PublicStreamIndex
-      18  u16 PdbDllVersion
-      20  u16 SymRecordStreamIndex
-      22  u16 PdbDllVersion (second)
-      24  u32 ModInfoSubstreamSize (bytes; NOT a stream index)
-      28  u32 SectionContribSize
-      32  u32 ModuleInfoStreamIndex
-      36  u32 SectionMapSize / ModInfoSize variant
-      40  u32 SourceInfoSize
-      44  u32 TypeServerMapSize
-      48  u16 OptionalDbgHeaderSize / EC substream size
-      ...
-
-    The original parser read offset 28 as a stream index (it is a byte count)
-    and offset 36 as a stream index (it is the old ModInfoSize field), which
-    is why it reported 0 modules and 0 function symbols on real PDBs.
-    """
-    if len(dbi_bytes) < 64:
-        raise ValueError("DBI stream too short")
-    version_signature = struct.unpack_from("<i", dbi_bytes, 0)[0]
-    if version_signature != -1:
-        raise ValueError(f"unexpected DBI version signature {version_signature}")
-    global_stream = struct.unpack_from("<H", dbi_bytes, 12)[0]
-    public_stream = struct.unpack_from("<H", dbi_bytes, 16)[0]
-    sym_stream16 = struct.unpack_from("<H", dbi_bytes, 20)[0]
-    modinfo_stream = struct.unpack_from("<I", dbi_bytes, 32)[0]
-    return {
-        "global_stream": global_stream,
-        "public_stream": public_stream,
-        "sym_stream": sym_stream16,
-        "modinfo_stream": modinfo_stream,
-    }
-
-
 PROC_SYMBOL_KINDS = frozenset({0x1110, 0x110F, 0x1147, 0x1146, 0x1155, 0x1156})
 
 
@@ -398,35 +368,66 @@ def _dbi_header(dbi_bytes):
     signature = struct.unpack_from("<i", dbi_bytes, 0)[0]
     if signature != -1:
         raise ValueError(f"unexpected DBI version signature {signature}")
+    version = struct.unpack_from("<I", dbi_bytes, 4)[0]
+    if version < 19990903:
+        raise ValueError(f"unsupported DBI version header {version}")
+    sizes = struct.unpack_from("<4i", dbi_bytes, 24)
+    if any(size < 0 for size in sizes):
+        raise ValueError("negative DBI substream size")
+    total = 64 + sum(sizes)
+    if total > len(dbi_bytes):
+        raise ValueError(f"DBI substream sizes {sizes} exceed stream length {len(dbi_bytes)}")
     return {
+        "version": version,
         "global_stream": struct.unpack_from("<H", dbi_bytes, 12)[0],
         "public_stream": struct.unpack_from("<H", dbi_bytes, 16)[0],
         "sym_stream": struct.unpack_from("<H", dbi_bytes, 20)[0],
-        "modi_size": struct.unpack_from("<i", dbi_bytes, 24)[0],
-        "seccontr_size": struct.unpack_from("<i", dbi_bytes, 28)[0],
-        "section_map_size": struct.unpack_from("<i", dbi_bytes, 32)[0],
-        "file_info_size": struct.unpack_from("<i", dbi_bytes, 36)[0],
+        "modi_size": sizes[0],
+        "seccontr_size": sizes[1],
+        "section_map_size": sizes[2],
+        "file_info_size": sizes[3],
     }
 
 
 def _parse_modinfo(dbi_bytes, header):
-    """Parse variable-length MODI entries from the DBI ModInfo substream."""
+    """Parse variable-length MODI entries from the DBI ModInfo substream.
+
+    Raises ValueError on a malformed/truncated record sequence so a broken DBI
+    stream cannot degrade into zero modules and an OK verdict.
+    """
     start = 64
-    end = min(len(dbi_bytes), start + max(0, header["modi_size"]))
+    size = header["modi_size"]
+    end = start + size
+    if end > len(dbi_bytes):
+        raise ValueError(f"DBI ModInfo substream {end} exceeds stream length {len(dbi_bytes)}")
+    if size == 0:
+        raise ValueError("DBI ModInfo substream is empty")
     modules = []
     p = start
-    while p + 64 <= end:
+    while p < end:
+        if p + 64 > end:
+            raise ValueError(f"truncated MODI record header at DBI offset {p}")
         module_sym_stream = struct.unpack_from("<H", dbi_bytes, p + 34)[0]
         sym_bytes, c11_bytes, c13_bytes = struct.unpack_from("<III", dbi_bytes, p + 36)
         q = p + 64
-        nul1 = dbi_bytes.find(bytes([0]), q, end)
+        nul1 = dbi_bytes.find(b"\x00", q, end)
         if nul1 < 0:
-            break
-        nul2 = dbi_bytes.find(bytes([0]), nul1 + 1, end)
+            raise ValueError(f"unterminated MODI module name at DBI offset {q}")
+        nul2 = dbi_bytes.find(b"\x00", nul1 + 1, end)
         if nul2 < 0:
-            break
+            raise ValueError(f"unterminated MODI object name at DBI offset {nul1 + 1}")
         name = dbi_bytes[q:nul1].decode("utf-8", "replace")
-        q = (nul2 + 2 + 3) & ~3  # two NUL strings, padded to 4 bytes
+        aligned = (nul2 + 2 + 3) & ~3  # two NUL strings, padded to 4 bytes
+        # Real rustc/MSVC PDBs end the last MODI record mid-padding: the declared
+        # ModInfo substream size excludes up to 4 bytes of alignment padding.
+        # Permit that only for the final record, and never beyond the DBI stream.
+        if aligned > end:
+            if aligned - end > 4 or aligned > len(dbi_bytes):
+                raise ValueError(f"MODI record at DBI offset {p} overruns ModInfo substream")
+            aligned_end = True
+        else:
+            aligned_end = False
+        q = aligned
         modules.append({
             "name": name,
             "module_sym_stream": module_sym_stream,
@@ -434,147 +435,344 @@ def _parse_modinfo(dbi_bytes, header):
             "c11_bytes": c11_bytes,
             "c13_bytes": c13_bytes,
         })
+        if aligned_end:
+            break
         p = q
     return modules
 
 
 def _parse_file_info_names(dbi_bytes, header):
-    """Return per-module source-file name lists from the DBI FileInfo substream."""
+    """Return per-module source-file name lists from the DBI FileInfo substream.
+
+    Raises ValueError on malformed structures; source index validation is
+    performed against the returned lists by the mandatory content validator.
+    """
     start = 64 + header["modi_size"] + header["seccontr_size"] + header["section_map_size"]
-    if start + 4 > len(dbi_bytes) or header["file_info_size"] < 4:
-        return []
+    end = start + header["file_info_size"]
+    if start + 4 > end or end > len(dbi_bytes):
+        raise ValueError("DBI FileInfo substream is truncated")
     num_modules = struct.unpack_from("<H", dbi_bytes, start)[0]
+    num_files = struct.unpack_from("<H", dbi_bytes, start + 2)[0]
+    # LLVM DBI FileInfo layout: u16 module count, u16 source-file count,
+    # num_modules × u16 (last file index per module, cumulative),
+    # num_modules × u16 (file count per module), then
+    # sum(file counts) × u32 (byte offsets into the trailing name table).
     counts_off = start + 4 + 2 * num_modules
-    if counts_off + 2 * num_modules > len(dbi_bytes):
-        return []
+    if counts_off + 2 * num_modules > end:
+        raise ValueError("DBI FileInfo module counts are truncated")
     counts = struct.unpack_from(f"<{num_modules}H", dbi_bytes, counts_off)
     offs_off = counts_off + 2 * num_modules
     total = sum(counts)
-    if offs_off + 4 * total > len(dbi_bytes):
-        return []
+    if total != num_files or offs_off + 4 * total > end:
+        raise ValueError(f"DBI FileInfo file count mismatch: header={num_files}, counts={total}")
     offsets = struct.unpack_from(f"<{total}I", dbi_bytes, offs_off)
     names_start = offs_off + 4 * total
-    per_module = []
-    pos = 0
-    for count in counts:
-        names = []
-        for _ in range(count):
-            off = offsets[pos]
-            pos += 1
-            np = names_start + off
-            if np >= len(dbi_bytes):
-                names.append("")
-                continue
-            nul = dbi_bytes.find(bytes([0]), np)
-            if nul < 0:
-                nul = len(dbi_bytes)
-            names.append(dbi_bytes[np:nul].decode("utf-8", "replace"))
-        per_module.append(names)
-    return per_module
+    names = []
+    for idx, off in enumerate(offsets):
+        np = names_start + off
+        if np >= end:
+            raise ValueError(f"DBI FileInfo name offset {off} (index {idx}) is out of range")
+        nul = dbi_bytes.find(b"\x00", np, end)
+        if nul < 0:
+            raise ValueError(f"DBI FileInfo name at offset {off} (index {idx}) is unterminated")
+        names.append(dbi_bytes[np:nul].decode("utf-8", "replace"))
+    # FileInfo names are a mandatory DBI structure check; C13 line records
+    # resolve filenames through the checksum subsection instead (see below).
+    return names
+
+
+C13_SIGNATURE = b"\xfe\xef\xfe\xef"
+
+
+def _find_string_table_stream(pdb_path, page_size, streams):
+    """Locate the C13 global string-table stream by its signature and size."""
+    for index, (size, _pages) in enumerate(streams):
+        if size < 12 or size > MAX_RECORD_BYTES:
+            continue
+        try:
+            data = _stream_bytes(pdb_path, page_size, streams[index])
+        except (OSError, ValueError):
+            continue
+        if data[:4] != C13_SIGNATURE or struct.unpack_from("<I", data, 4)[0] != 1:
+            continue
+        declared = struct.unpack_from("<I", data, 8)[0]
+        if 4 <= declared <= size - 12:
+            return data
+    raise ValueError("no valid C13 string-table stream found in PDB")
+
+
+def _parse_checksums(data, start, size, string_table):
+    """Map FileChecksum entry byte offsets (C13 name_index) to filenames.
+
+    LLVM FileChecksumEntryHeader: u32 FileNameOffset, u8 ChecksumSize,
+    u8 ChecksumKind; checksum bytes follow and the whole entry is 4-byte aligned.
+    Filename offsets index the C13 string-table payload (after its 12-byte header).
+    """
+    end = start + size
+    if start < 0 or size < 0 or end > len(data):
+        raise ValueError(f"C13 FileChecksums range {start}+{size} exceeds module stream length {len(data)}")
+    out = {}
+    pos = start
+    while pos + 6 <= end:
+        name_off, checksum_size, _kind = struct.unpack_from("<IBB", data, pos)
+        entry_len = (6 + checksum_size + 3) & ~3
+        if pos + entry_len > end:
+            raise ValueError(f"truncated C13 FileChecksum entry at offset {pos}")
+        np = 12 + name_off
+        if np < 12 or np >= len(string_table):
+            raise ValueError(f"C13 FileChecksum filename offset {name_off} is out of range")
+        nul = string_table.find(b"\x00", np)
+        if nul < 0:
+            raise ValueError(f"C13 FileChecksum filename at offset {name_off} is unterminated")
+        out[pos - start] = string_table[np:nul].decode("utf-8", "replace")
+        pos += entry_len
+    return out
 
 
 def _parse_c13_lines(data, start, size):
-    """Parse C13 line subsections; return list of {segment, offset, name_index, entries}."""
-    end = min(len(data), start + size)
+    """Parse C13 line subsections; return list of {segment, offset, name_index, entries}.
+
+    Raises ValueError on invalid subsection boundaries or line counts instead of
+    silently truncating, so a malformed C13 table cannot pass the mandatory gate.
+    """
+    end = start + size
+    if start < 0 or size < 0 or end > len(data):
+        raise ValueError(f"C13 line table range {start}+{size} exceeds module stream length {len(data)}")
+    if size == 0:
+        return []
     p = start
     blocks = []
-    while p + 8 <= end:
+    while p < end:
+        if p + 8 > end:
+            raise ValueError(f"truncated C13 subsection header at offset {p}")
         kind, length = struct.unpack_from("<II", data, p)
         sect_end = p + 8 + length
         if length == 0 or sect_end > end or length > 100_000_000:
-            break
+            raise ValueError(f"invalid C13 subsection at offset {p}: kind={kind:#x} length={length}")
         body = p + 8
         if kind == 0xF2 and body + 12 <= sect_end:  # Lines subsection
             reloc_off, reloc_seg, flags, _ = struct.unpack_from("<IHII", data, body)
             q = body + 12
-            while q + 12 <= sect_end:
+            while q < sect_end:
+                if q + 12 > sect_end:
+                    raise ValueError(f"truncated C13 line block at offset {q}")
                 name_idx, num_lines, _ = struct.unpack_from("<III", data, q)
                 q += 12
-                if num_lines > 1_000_000 or q + num_lines * 8 > sect_end:
-                    break
+                line_bytes = num_lines * 8
+                col_bytes = (num_lines * 4) if (flags & 1) else 0
+                if num_lines > 1_000_000 or q + line_bytes + col_bytes > sect_end:
+                    raise ValueError(f"invalid C13 line block at offset {q}: {num_lines} lines")
                 entries = []
                 for i in range(num_lines):
                     off, lf = struct.unpack_from("<II", data, q + i * 8)
                     entries.append((off, lf & 0x00FFFFFF))
                 blocks.append({
-                    "reloc_offset": reloc_off, "reloc_segment": reloc_seg,
-                    "name_index": name_idx, "entries": entries,
+                    "reloc_offset": reloc_off,
+                    "reloc_segment": reloc_seg,
+                    "name_index": name_idx,
+                    "entries": entries,
                 })
-                q += num_lines * 8
-                if flags & 1:  # column info present
-                    q += num_lines * 4
+                q += line_bytes + col_bytes
         p = sect_end
     return blocks
 
 
-def count_records_diagnostic(pdb_path):
-    """Optional DBI/module/function/line counters for reports only.
+def _normalize_source_path(path):
+    """Normalize a PDB-recorded source path for Windows path comparison.
 
-    These counters are never a mandatory publish gate: that is EXE/PDB identity
-    plus the TPI count. They use the documented PDB 7.00 DBI layout (LLVM docs)
-    to walk module records, module symbol streams and C13 line tables.
+    Handles mixed separators, drive letters, extended-length prefixes, relative
+    segments and case. Returns a Windows-style path with forward slashes removed
+    and "." / ".." components resolved; never resolves symlinks or touches disk.
+    """
+    if not isinstance(path, str) or not path:
+        return ""
+    value = path.replace("/", "\\")
+    if value.startswith("\\\\?\\"):
+        value = value[4:]
+    if value.startswith("UNC\\"):
+        value = "\\\\" + value[4:]
+    # Normalize drive letter case; keep UNC shares intact.
+    if len(value) >= 2 and value[1] == ":":
+        value = value[0].lower() + value[1:]
+    parts = []
+    rooted = value.startswith("\\")
+    for part in value.split("\\"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if parts and parts[-1] != "..":
+                parts.pop()
+            continue
+        parts.append(part)
+    normalized = "\\".join(parts).lower()
+    return ("\\" if rooted else "") + normalized
+
+
+def _is_project_source(source, source_root):
+    """Return True when source lies under source_root/src (or source_root)."""
+    if not source_root:
+        return False
+    src = _normalize_source_path(source)
+    root = _normalize_source_path(source_root)
+    if not src or not root:
+        return False
+    # Only source-code files count.
+    if not src.endswith((".rs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp")):
+        return False
+    # Relative source paths (e.g. "src/main.rs") are relative to the checkout
+    # root. POSIX absolute paths such as "/rustc/..." are NOT relative and must
+    # never be reinterpreted against a Windows checkout root.
+    is_absolute = (
+        (len(src) >= 2 and src[1] == ":")
+        or src.startswith("\\")
+        or (len(source) >= 1 and source[0] in ("/", "\\"))
+    )
+    if not is_absolute:
+        src = root.rstrip("\\") + "\\" + src.lstrip("\\")
+    roots = [root]
+    src_part = root.rstrip("\\") + "\\src"
+    if src_part not in roots:
+        roots.append(src_part)
+    for candidate in roots:
+        if src.startswith(candidate.rstrip("\\") + "\\"):
+            return True
+    return False
+
+
+def validate_debug_content(pdb_path, source_root=None):
+    """Mandatory DBI/module/function/C13/source-line verification.
+
+    Returns a summary dict with verified counters and mappings. Raises
+    ValueError on any malformed structure or missing mandatory content; the
+    caller maps the failure reason to a non-zero verdict.
     """
     page_size, streams, _ = resolve_streams(pdb_path)
-    dbi_bytes = _stream_bytes(pdb_path, page_size, streams[DBI_STREAM]) if DBI_STREAM < len(streams) else b""
-    try:
-        header = _dbi_header(dbi_bytes)
-    except ValueError:
-        header = {"global_stream": 0, "public_stream": 0, "sym_stream": 0,
-                  "modi_size": 0, "seccontr_size": 0, "section_map_size": 0,
-                  "file_info_size": 0}
-
+    if DBI_STREAM >= len(streams):
+        raise ValueError("missing mandatory PDB DBI stream 3")
+    dbi_size, dbi_pages = streams[DBI_STREAM]
+    if dbi_size == 0 or not dbi_pages:
+        raise ValueError("DBI stream 3 is empty")
+    dbi_bytes = _stream_bytes(pdb_path, page_size, streams[DBI_STREAM])
+    header = _dbi_header(dbi_bytes)
     modules = _parse_modinfo(dbi_bytes, header)
-    file_names = _parse_file_info_names(dbi_bytes, header)
+    if not modules:
+        raise ValueError("DBI ModInfo substream contains no module records")
+    _parse_file_info_names(dbi_bytes, header)  # structural validation of FileInfo
+    string_table = _find_string_table_stream(pdb_path, page_size, streams)
+
     function_count = 0
+    modules_with_symbols = 0
+    c13_blocks = 0
+    mappings = []
     sample_functions = []
-    verified_line_map = None
     for index, module in enumerate(modules):
         stream_index = module["module_sym_stream"]
-        if stream_index == 0xFFFF or stream_index >= len(streams):
+        if stream_index in (0, 0xFFFF):
+            # MSVC emits import descriptors and C object modules that point at
+            # stream 0 or have no stream. They carry no module symbol records;
+            # the mandatory counters below still require real modules to exist.
             continue
+        if stream_index >= len(streams):
+            raise ValueError(
+                f"module {index} ({module['name']!r}) has invalid symbol stream index {stream_index}"
+            )
+        stream_size, _pages = streams[stream_index]
+        if stream_size == 0:
+            raise ValueError(f"module {index} symbol stream {stream_index} is empty")
+        needed = module["sym_bytes"] + module["c11_bytes"] + module["c13_bytes"]
+        if needed > stream_size:
+            raise ValueError(
+                f"module {index} symbol/C13 byte counts {needed} exceed stream {stream_index} size {stream_size}"
+            )
         data = _stream_bytes(pdb_path, page_size, streams[stream_index])
         sym_end = min(len(data), module["sym_bytes"])
-        first_proc = None
-        for _, kind, payload in _iter_sym_records(data, 4, sym_end):
-            if kind in PROC_SYMBOL_KINDS:
-                function_count += 1
-                proc = _parse_proc_symbol(payload)
-                if proc and proc["name"] and len(sample_functions) < 32:
-                    if proc["name"] not in [s["name"] for s in sample_functions]:
-                        sample_functions.append(proc)
-                if first_proc is None and proc:
-                    first_proc = proc
-        if verified_line_map is None and module["c13_bytes"] and first_proc:
-            c13_start = module["sym_bytes"] + module["c11_bytes"]
-            blocks = _parse_c13_lines(data, c13_start, module["c13_bytes"])
-            for block in blocks:
-                if (block["reloc_segment"] == first_proc["segment"]
-                        and block["reloc_offset"] == first_proc["code_offset"]
-                        and block["entries"]):
-                    names = file_names[index] if index < len(file_names) else []
-                    name_idx = block["name_index"]
-                    if name_idx < len(names):
-                        verified_line_map = {
-                            "function": first_proc["name"],
-                            "source": names[name_idx],
-                            "line": block["entries"][0][1],
-                        }
-                    break
+        modules_with_symbols += 1
+        procs = []
+        for offset, kind, payload in _iter_sym_records(data, 4, sym_end):
+            if kind not in PROC_SYMBOL_KINDS:
+                continue
+            proc = _parse_proc_symbol(payload)
+            if proc is None or not proc["name"]:
+                raise ValueError(f"invalid procedure symbol record at module {index}, offset {offset}")
+            function_count += 1
+            procs.append(proc)
+            if len(sample_functions) < 32 and proc["name"] not in [s["name"] for s in sample_functions]:
+                sample_functions.append(proc)
+        if module["c13_bytes"] == 0 or not procs:
+            continue
+        c13_start = module["sym_bytes"] + module["c11_bytes"]
+        c13_end = c13_start + module["c13_bytes"]
+        # Locate the C13 FileChecksums subsection (kind 0xF4) in this module.
+        checksums = {}
+        pos = c13_start
+        while pos + 8 <= c13_end:
+            kind, length = struct.unpack_from("<II", data, pos)
+            sect_end = pos + 8 + length
+            if length == 0 or sect_end > c13_end:
+                raise ValueError(f"invalid C13 subsection at module {index} offset {pos}")
+            if kind == 0xF4:
+                checksums = _parse_checksums(data, pos + 8, length, string_table)
+            pos = sect_end
+        blocks = _parse_c13_lines(data, c13_start, module["c13_bytes"])
+        c13_blocks += len(blocks)
+        for block in blocks:
+            if not block["entries"]:
+                continue
+            name_idx = block["name_index"]
+            if name_idx not in checksums:
+                raise ValueError(
+                    f"module {index} C13 name index {name_idx} has no FileChecksum entry"
+                )
+            source = checksums[name_idx]
+            if not source:
+                raise ValueError(f"module {index} C13 name index {name_idx} has no filename")
+            for proc in procs:
+                # A line block is attached to a procedure only when its relocation
+                # segment/offset matches the PROCSYM32 code address exactly.
+                if (block["reloc_segment"] != proc["segment"]
+                        or block["reloc_offset"] != proc["code_offset"]):
+                    continue
+                mapping = {
+                    "function": proc["name"],
+                    "source": source,
+                    "line": block["entries"][0][1],
+                    "segment": proc["segment"],
+                    "offset": proc["code_offset"],
+                }
+                mappings.append(mapping)
+                break
 
-    out = {
+    if modules_with_symbols == 0:
+        raise ValueError("no module contains an associated symbol stream")
+    if function_count == 0:
+        raise ValueError("no valid procedure/function symbols found")
+    if c13_blocks == 0:
+        raise ValueError("no valid C13 source-line subsections found")
+    if not mappings:
+        raise ValueError("no function maps to a source file and line via C13 line records")
+
+    project_mappings = [m for m in mappings if _is_project_source(m["source"], source_root)]
+    return {
         "stream_count": len(streams),
-        "stream_sizes": [s for (s, _) in streams[:8]],
-        "dbi_size": streams[DBI_STREAM][0] if DBI_STREAM < len(streams) else 0,
+        "dbi_size": dbi_size,
         "dbi_global_stream": header["global_stream"],
         "dbi_public_stream": header["public_stream"],
         "dbi_sym_stream": header["sym_stream"],
         "module_count": len(modules),
-        "modules_with_symbols": sum(1 for m in modules if m["module_sym_stream"] != 0xFFFF),
+        "modules_with_symbols": modules_with_symbols,
         "function_symbols": function_count,
+        "c13_line_blocks": c13_blocks,
+        "verified_source_line_mappings": len(mappings),
+        "verified_project_source_mappings": len(project_mappings),
         "sample_function_symbols": [s["name"] for s in sample_functions],
-        "verified_source_line_mapping": verified_line_map,
+        "verified_source_line_mapping": mappings[0],
+        "sample_project_source_mappings": project_mappings[:8],
     }
-    return out
+
+
+def count_records_diagnostic(pdb_path):
+    """Compatibility wrapper: strict content validation used by legacy callers."""
+    return validate_debug_content(pdb_path)
 
 
 def scan_source_paths(pdb_path):
@@ -664,7 +862,7 @@ def _fail(report, json_path, verdict, message, code):
 
 
 def verify(exe_path, explicit_pdb=None, json_path=None, min_tpi_records=5000,
-           min_pdb_bytes=100_000, min_source_paths=20):
+           min_pdb_bytes=100_000, min_source_paths=20, source_root=None):
     """Run all mandatory stages; return (exit_code, report). Never raises."""
     report = {"exe": exe_path}
     if not os.path.exists(exe_path):
@@ -734,7 +932,47 @@ def verify(exe_path, explicit_pdb=None, json_path=None, min_tpi_records=5000,
         return _fail(report, json_path, "pdb_malformed",
                      f"mandatory PDB verification failed: {e}", EXIT_INPUT)
 
-    # Optional diagnostics: failures must never erase the mandatory verdict.
+    # Stages 7-12: mandatory DBI/module/function/C13/source-line verification.
+    # Any exception here is a hard failure; diagnostics never override it.
+    if source_root is None:
+        source_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    report["source_root"] = source_root
+    try:
+        diag = validate_debug_content(pdb_path, source_root=source_root)
+        report["diagnostic"] = diag
+        report["module_count"] = diag["module_count"]
+        report["modules_with_symbols"] = diag["modules_with_symbols"]
+        report["function_symbols"] = diag["function_symbols"]
+        report["verified_source_line_mappings"] = diag["verified_source_line_mappings"]
+        report["verified_project_source_mappings"] = diag["verified_project_source_mappings"]
+        print(
+            f"[mandatory debug content] modules={diag['module_count']} "
+            f"with_symbols={diag['modules_with_symbols']} "
+            f"functions={diag['function_symbols']} "
+            f"mappings={diag['verified_source_line_mappings']} "
+            f"project_mappings={diag['verified_project_source_mappings']}"
+        )
+    except Exception as e:  # noqa: BLE001 - mandatory stage: any failure is fail-closed
+        message = str(e)
+        if "project" in message.lower():
+            verdict, code = "no_project_mapping", EXIT_NO_PROJECT_MAPPING
+        elif "function" in message.lower() or "procedure" in message.lower():
+            verdict, code = "no_function_symbols", EXIT_NO_FUNCTIONS
+        elif "c13" in message.lower() or "line" in message.lower() or "mapping" in message.lower():
+            verdict, code = "no_source_lines", EXIT_NO_LINES
+        else:
+            verdict, code = "invalid_dbi", EXIT_DBI
+        return _fail(report, json_path, verdict, f"mandatory debug content verification failed: {message}", code)
+
+    if diag["verified_project_source_mappings"] == 0:
+        return _fail(
+            report, json_path, "no_project_mapping",
+            "no verified C13 function/source-line mapping belongs to the checked-out "
+            f"msvc-kit source tree under {source_root!r}",
+            EXIT_NO_PROJECT_MAPPING,
+        )
+
+    # Optional supplementary diagnostics: never erase the mandatory verdict.
     try:
         src_paths = scan_source_paths(pdb_path)
         report["source_path_tokens"] = len(src_paths)
@@ -750,16 +988,9 @@ def verify(exe_path, explicit_pdb=None, json_path=None, min_tpi_records=5000,
         report.setdefault("warnings", []).append(
             f"PDB size {report['pdb_size']} < {min_pdb_bytes}"
         )
-    try:
-        diag = count_records_diagnostic(pdb_path)
-        report["diagnostic"] = diag
-        print(f"[diagnostic MSF-walk] modules={diag.get('module_count')} "
-              f"function_symbols={diag.get('function_symbols')}")
-    except Exception as e:  # noqa: BLE001 - optional only
-        report.setdefault("warnings", []).append(f"DBI diagnostic failed: {e}")
 
-    print("\nOK: EXE/PDB identity (GUID+Age) matches and the PDB has substantive "
-          "debug type information.")
+    print("\nOK: EXE/PDB identity, DBI modules, function symbols, C13 source lines "
+          "and msvc-kit project source mappings all verified.")
     report["verdict"] = "ok"
     _write(json_path, report)
     return 0, report
@@ -778,6 +1009,9 @@ def main(argv=None):
                     help="Fewer distinct source paths only gets a warning (default 20)")
     ap.add_argument("--min-tpi-records", type=int, default=5000,
                     help="Fewer TPI records => failure (default 5000)")
+    ap.add_argument("--source-root", default=None,
+                    help="Checked-out msvc-kit source root (CI passes GITHUB_WORKSPACE); "
+                         "defaults to the repository containing this script")
     args = ap.parse_args(argv)
     if args.self_test:
         return _self_test()
@@ -788,6 +1022,7 @@ def main(argv=None):
         min_tpi_records=args.min_tpi_records,
         min_pdb_bytes=args.min_pdb_bytes,
         min_source_paths=args.min_source_paths,
+        source_root=args.source_root,
     )
     return code
 

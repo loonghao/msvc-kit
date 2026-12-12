@@ -3,8 +3,13 @@
 
 Run via `python3 -m unittest discover -s scripts -p "test_*.py"` (the same
 command CI's test-scripts job uses). No MSVC or Windows required: minimal PE,
-MSF 7.00 PDB and DBI fixtures are synthesized in temp files to exercise the
-real mandatory verification entry point deterministically.
+MSF 7.00 PDB, DBI, module symbol and C13 line fixtures are synthesized in temp
+files to exercise the real mandatory verification entry point deterministically.
+
+The fixtures model the structures emitted by rustc/MSVC: a module symbol
+stream whose C13 FileChecksums (0xF4) subsection maps a name offset from the
+global C13 string-table stream, and a Lines (0xF2) subsection whose relocation
+segment/offset matches a PROCSYM32 record.
 """
 
 import json
@@ -23,6 +28,18 @@ import symbols_manifest  # noqa: E402
 
 GUID_A = bytes.fromhex("00112233445566778899AABBCCDDEEFF")
 GUID_B = bytes.fromhex("FFEEDDCCBBAA99887766554433221100")
+
+# A project source path as rustc records it on a Windows CI runner.
+PROJECT_PATH = "D:\\a\\msvc-kit-rs\\msvc-kit-rs\\src\\main.rs"
+PROJECT_ROOT = "D:\\a\\msvc-kit-rs\\msvc-kit-rs"
+DEPENDENCY_PATH = "C:\\Users\\runneradmin\\.cargo\\registry\\src\\some-crate-1.0\\src\\lib.rs"
+
+# Symbol / CodeView constants used by the fixtures.
+PROC_SYM = 0x1110
+C13_LINES = 0xF2
+C13_CHECKSUMS = 0xF4
+SEG = 1
+CODE_OFFSET = 0x1000
 
 
 def _make_msf(streams, page_size=4096):
@@ -78,30 +95,92 @@ def _malformed_tpi():
     return header + struct.pack("<H", 32) + b"\x00\x01"
 
 
-def _make_pe(guid, age, pdb_name):
-    """Build a minimal PE32+ with one .rdata section and a CodeView RSDS entry."""
-    header = bytearray(0x200)
-    header[0:2] = b"MZ"
-    struct.pack_into("<I", header, 0x3C, 0x80)
-    header[0x80:0x84] = b"PE\0\0"
-    coff = 0x84
-    struct.pack_into("<H", header, coff + 2, 1)      # one section
-    struct.pack_into("<H", header, coff + 16, 240)   # size of optional header
-    opt = coff + 20
-    struct.pack_into("<H", header, opt, 0x20B)       # PE32+
-    # Debug directory data entry 6 (IMAGE_DIRECTORY_ENTRY_DEBUG): RVA 0x1000.
-    struct.pack_into("<II", header, opt + 112 + 6 * 8, 0x1000, 28)
-    sec_off = opt + 240
-    header[sec_off:sec_off + 8] = b".rdata\0\0"
-    struct.pack_into("<IIII", header, sec_off + 8, 0x100, 0x1000, 0x400, 0x200)
-    pe = bytes(header) + b"\x00" * (0x200 - len(header))
+def _string_table_stream(paths):
+    """C13 global string table: signature, version, byte size, NUL strings."""
+    payload = bytearray()
+    offsets = {}
+    for path in paths:
+        offsets[path] = len(payload)
+        payload += path.encode("utf-8") + b"\x00"
+    header = symbols_check.C13_SIGNATURE + struct.pack("<II", 1, len(payload))
+    return bytes(header) + bytes(payload), offsets
 
-    cv = b"RSDS" + guid + struct.pack("<I", age) + pdb_name.encode() + b"\x00"
-    debug_dir = struct.pack("<IIHHIII", 0, 0, 0, 0, 2, len(cv), 0x1100)
-    rdata = bytearray(0x200)
-    rdata[0:28] = debug_dir
-    rdata[0x100:0x100 + len(cv)] = cv
-    return pe + bytes(rdata)
+
+def _c13_checksums(name_offset):
+    """0xF4 FileChecksums subsection with one checksum entry at offset 0."""
+    entry = struct.pack("<IBB", name_offset, 0, 0)  # no checksum bytes
+    entry += b"\x00" * ((-len(entry)) % 4)
+    return struct.pack("<II", C13_CHECKSUMS, len(entry)) + entry
+
+
+def _c13_lines(name_index=0, segment=SEG, offset=CODE_OFFSET, line=42,
+               entries=None, bad_boundary=False):
+    """0xF2 Lines subsection with one line block."""
+    if entries is None:
+        entries = [(offset, (line | 0x80000000))]  # statement bit
+    block = struct.pack("<III", name_index, len(entries), 12 + 8 * len(entries))
+    for off, flags in entries:
+        block += struct.pack("<II", off, flags)
+    fragment = struct.pack("<IHHI", offset, segment, 0, 0x100) + block
+    length = len(fragment) + (4 if bad_boundary else 0)
+    return struct.pack("<II", C13_LINES, length) + fragment
+
+
+def _proc_symbol(name, segment=SEG, offset=CODE_OFFSET, kind=PROC_SYM):
+    """A PROCSYM32 (or GPROC32) symbol record with its NUL-terminated name."""
+    body = struct.pack("<8I", 0, 0, 0, 0x100, 0, 0, 0x1234, offset)
+    body += struct.pack("<H", segment) + b"\x00"  # segment + flags
+    body += name.encode("utf-8") + b"\x00"
+    return struct.pack("<HH", len(body) + 2, kind) + body
+
+
+def _module_stream(procs, c13, signature=b"\x04\x00\x00\x00"):
+    return signature + b"".join(procs) + c13
+
+
+def _file_info(path=PROJECT_PATH):
+    """Minimal DBI FileInfo substream with one module and one source file."""
+    encoded = path.encode("utf-8") + b"\x00"
+    data = struct.pack("<HH", 1, 1) + struct.pack("<HH", 1, 1)
+    data += struct.pack("<I", 0) + encoded
+    return data
+
+
+def _dbi(modi_size=None, module_stream_index=4, modi_bytes=None, bad_signature=False):
+    """Minimal DBI stream with exactly one MODI record and a FileInfo substream."""
+    if modi_bytes is None:
+        obj_name = b"test.obj\x00"
+        mod_name = b"test module\x00"
+        header = struct.pack("<III", 0, 1, 0)  # unused fields
+        header += struct.pack("<H", 0xFFFF)   # sym stream index (unused)
+        header += struct.pack("<III", 0, 0, 0)  # sym/c11/c13 byte counts
+        tail = mod_name + obj_name
+        padded = header + tail
+        padded += b"\x00" * ((-len(padded)) % 4)
+        modi_bytes = padded
+    if modi_size is None:
+        modi_size = len(modi_bytes)
+    file_info = _file_info()
+    head = bytearray(64)
+    struct.pack_into("<i", head, 0, 1 if bad_signature else -1)
+    struct.pack_into("<I", head, 4, 19990903)
+    struct.pack_into("<i", head, 8, 1)
+    struct.pack_into("<H", head, 12, 0)   # global stream
+    struct.pack_into("<H", head, 16, 0)   # public stream
+    struct.pack_into("<H", head, 20, 0)   # sym stream
+    struct.pack_into("<4i", head, 24, modi_size, 0, 0, len(file_info))
+    return bytes(head) + modi_bytes + file_info
+
+
+def _modinfo(sym_stream_index=4, sym_bytes=0, c11_bytes=0, c13_bytes=0,
+             name=b"test module", obj=b"test.obj"):
+    header = bytearray(64)
+    struct.pack_into("<III", header, 0, 0, 1, 0)
+    struct.pack_into("<H", header, 34, sym_stream_index)
+    struct.pack_into("<III", header, 36, sym_bytes, c11_bytes, c13_bytes)
+    tail = name + b"\x00" + obj + b"\x00"
+    record = bytes(header) + tail
+    return record + b"\x00" * ((-len(record)) % 4)
 
 
 class _FixtureTest(unittest.TestCase):
@@ -118,22 +197,69 @@ class _FixtureTest(unittest.TestCase):
     def pair(self, *, cv_guid=GUID_A, cv_age=1, pdb_guid=GUID_A, pdb_age=1,
              pdb_name=b"symbols.pdb", tpi_records=6000, malformed_tpi=False,
              explicit_pdb=None, rdp_name=None, pdb_info=None, streams=None,
-             min_tpi_records=5000, json_name=None):
+             min_tpi_records=5000, json_name=None, source_root=PROJECT_ROOT,
+             source_path=PROJECT_PATH, with_mapping=True, function_name="msvc_kit::main",
+             map_segment=SEG, map_offset=CODE_OFFSET, line=42,
+             checksum_index=0, bad_c13_boundary=False, module_sym_stream=4):
         exe = self._write("sample.exe", _make_pe(cv_guid, cv_age, rdp_name or pdb_name.decode()))
         if streams is None:
+            stream_data, offsets = _string_table_stream([source_path])
+            name_offset = offsets[source_path] if source_path else 0
+            procs = [_proc_symbol(function_name)] if with_mapping else []
+            if with_mapping:
+                c13 = _c13_checksums(name_offset) + _c13_lines(
+                    name_index=checksum_index, segment=map_segment, offset=map_offset,
+                    line=line, bad_boundary=bad_c13_boundary,
+                )
+            else:
+                c13 = b""
+            mod = _modinfo(
+                sym_stream_index=module_sym_stream,
+                sym_bytes=(4 + sum(len(p) for p in procs)) if procs else 0,
+                c13_bytes=len(c13),
+            )
+            module_stream = _module_stream(procs, c13)
             streams = [b"", pdb_info if pdb_info is not None else _pdb_info(pdb_guid, pdb_age),
-                       _malformed_tpi() if malformed_tpi else _tpi(tpi_records)]
+                       _malformed_tpi() if malformed_tpi else _tpi(tpi_records),
+                       _dbi(modi_bytes=mod),
+                       module_stream,  # stream 4: module symbol stream
+                       stream_data]   # stream 5: C13 string table
         pdb = self._write(pdb_name.decode().replace("/", "_").replace("\\", "_"),
                           _make_msf(streams))
         report_path = os.path.join(self.tmp.name, json_name or "report.json")
         code, report = symbols_check.verify(
             exe, explicit_pdb=explicit_pdb or pdb, json_path=report_path,
-            min_tpi_records=min_tpi_records,
+            min_tpi_records=min_tpi_records, source_root=source_root,
         )
         with open(report_path, encoding="utf-8") as f:
             on_disk = json.load(f)
         self.assertEqual(on_disk, report)
         return code, report
+
+
+def _make_pe(guid, age, pdb_name):
+    """Build a minimal PE32+ with one .rdata section and a CodeView RSDS entry."""
+    header = bytearray(0x200)
+    header[0:2] = b"MZ"
+    struct.pack_into("<I", header, 0x3C, 0x80)
+    header[0x80:0x84] = b"PE\0\0"
+    coff = 0x84
+    struct.pack_into("<H", header, coff + 2, 1)      # one section
+    struct.pack_into("<H", header, coff + 16, 240)   # size of optional header
+    opt = coff + 20
+    struct.pack_into("<H", header, opt, 0x20B)       # PE32+
+    struct.pack_into("<II", header, opt + 112 + 6 * 8, 0x1000, 28)
+    sec_off = opt + 240
+    header[sec_off:sec_off + 8] = b".rdata\0\0"
+    struct.pack_into("<IIII", header, sec_off + 8, 0x100, 0x1000, 0x400, 0x200)
+    pe = bytes(header) + b"\x00" * (0x200 - len(header))
+
+    cv = b"RSDS" + guid + struct.pack("<I", age) + pdb_name.encode() + b"\x00"
+    debug_dir = struct.pack("<IIHHIII", 0, 0, 0, 0, 2, len(cv), 0x1100)
+    rdata = bytearray(0x200)
+    rdata[0:28] = debug_dir
+    rdata[0x100:0x100 + len(cv)] = cv
+    return pe + bytes(rdata)
 
 
 class TestRecordCounter(unittest.TestCase):
@@ -160,6 +286,9 @@ class TestMandatoryVerification(_FixtureTest):
         self.assertTrue(report["identity_match"]["guid_match"])
         self.assertTrue(report["identity_match"]["age_match"])
         self.assertTrue(report["identity_match"]["complete_match"])
+        self.assertGreater(report["module_count"], 0)
+        self.assertGreater(report["function_symbols"], 0)
+        self.assertGreater(report["verified_project_source_mappings"], 0)
 
     def test_guid_match_age_mismatch_fails(self):
         code, report = self.pair(pdb_age=2)
@@ -206,26 +335,17 @@ class TestMandatoryVerification(_FixtureTest):
         self.assertEqual(code, symbols_check.EXIT_INPUT)
         self.assertEqual(report["verdict"], "pdb_malformed")
 
-    def test_diagnostic_failure_after_tpi_parse_still_enforces_mandatory_gate(self):
-        code, report = self.pair()
-        self.assertEqual(code, 0)
-        # A broken DBI stream must not turn the successful mandatory result into OK-by-accident
-        # or erase the TPI count. It is optional and only adds a warning.
-        self.assertIn("tpi_records", report)
-        self.assertEqual(report["tpi_records"], 6000)
-        original = symbols_check.count_records_diagnostic
+    def test_diagnostic_parser_failure_is_mandatory(self):
+        # A parser failure in DBI/content verification must never produce "ok".
+        original = symbols_check.validate_debug_content
         try:
-            symbols_check.count_records_diagnostic = lambda _: (_ for _ in ()).throw(RuntimeError("boom"))
-            code2, report2 = symbols_check.verify(
-                os.path.join(self.tmp.name, "sample.exe"),
-                explicit_pdb=os.path.join(self.tmp.name, "symbols.pdb"),
-                min_tpi_records=5000,
-            )
-            self.assertEqual(code2, 0)
-            self.assertTrue(any("DBI diagnostic failed" in w for w in report2.get("warnings", [])))
-            self.assertEqual(report2["tpi_records"], 6000)
+            symbols_check.validate_debug_content = lambda *_a, **_k: (_ for _ in ()).throw(
+                RuntimeError("boom"))
+            code, report = self.pair()
+            self.assertNotEqual(code, 0)
+            self.assertNotEqual(report.get("verdict"), "ok")
         finally:
-            symbols_check.count_records_diagnostic = original
+            symbols_check.validate_debug_content = original
 
     def test_below_minimum_tpi_fails(self):
         code, report = self.pair(tpi_records=3)
@@ -263,8 +383,6 @@ class TestPdbFilename(_FixtureTest):
             symbols_check._safe_pdb_basename("")
         with self.assertRaises(ValueError):
             symbols_check._safe_pdb_basename("\\")
-        # The mandatory entry point must reject an EXE whose RSDS name is empty:
-        # its filename validator raises before any PDB fallback is considered.
         exe = self._write("sample.exe", _make_pe(GUID_A, 1, ""))
         pdb = self._write("symbols.pdb", _make_msf([b"", _pdb_info(GUID_A, 1), _tpi(6000)]))
         code, report = symbols_check.verify(exe, explicit_pdb=pdb)
@@ -272,15 +390,93 @@ class TestPdbFilename(_FixtureTest):
         self.assertEqual(report["verdict"], "pdb_name_mismatch")
 
 
+class TestDbiContent(_FixtureTest):
+    """Mandatory DBI/module/function/C13/source-line gates."""
+
+    def test_missing_dbi_stream_fails(self):
+        code, report = self.pair(streams=[b"", _pdb_info(GUID_A, 1), _tpi(6000)])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(report.get("verdict"), "invalid_dbi")
+
+    def test_malformed_dbi_header_fails(self):
+        code, report = self.pair(streams=[b"", _pdb_info(GUID_A, 1), _tpi(6000), b"not dbi"])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(report.get("verdict"), "invalid_dbi")
+
+    def test_empty_module_information_fails(self):
+        code, report = self.pair(streams=[b"", _pdb_info(GUID_A, 1), _tpi(6000), _dbi(modi_bytes=b"")])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(report.get("verdict"), "invalid_dbi")
+
+    def test_invalid_module_symbol_stream_index_fails(self):
+        code, report = self.pair(module_sym_stream=99)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(report.get("verdict"), "invalid_dbi")
+
+    def test_module_with_no_procedure_records_fails(self):
+        code, report = self.pair(with_mapping=False)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(report.get("verdict"), "no_function_symbols")
+
+    def test_procedure_without_source_line_records_fails(self):
+        stream_data, offsets = _string_table_stream([PROJECT_PATH])
+        procs = [_proc_symbol("msvc_kit::main")]
+        mod = _modinfo(sym_stream_index=4, sym_bytes=4 + sum(len(p) for p in procs), c13_bytes=0)
+        streams = [b"", _pdb_info(GUID_A, 1), _tpi(6000), _dbi(modi_bytes=mod),
+                   _module_stream(procs, b""), stream_data]
+        code, report = self.pair(streams=streams)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(report.get("verdict"), "no_source_lines")
+
+    def test_c13_invalid_boundaries_fail(self):
+        code, report = self.pair(bad_c13_boundary=True)
+        self.assertNotEqual(code, 0)
+
+    def test_source_file_index_mismatch_fails(self):
+        # Checksum entry only defines offset 0; referencing offset 40 is invalid.
+        code, report = self.pair(checksum_index=40)
+        self.assertNotEqual(code, 0)
+
+    def test_procedure_line_address_mismatch_fails(self):
+        code, report = self.pair(map_offset=CODE_OFFSET + 0x100)
+        self.assertNotEqual(code, 0)
+        self.assertIn(report.get("verdict"), ("no_function_symbols", "no_source_lines"))
+
+    def test_valid_function_to_source_mapping_passes(self):
+        code, report = self.pair()
+        self.assertEqual(code, 0)
+        mapping = report["diagnostic"]["verified_source_line_mapping"]
+        self.assertEqual(mapping["function"], "msvc_kit::main")
+        self.assertIn("src\\main.rs", mapping["source"])
+
+    def test_mapping_to_dependency_only_fails(self):
+        code, report = self.pair(source_path=DEPENDENCY_PATH)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(report.get("verdict"), "no_project_mapping")
+
+    def test_mapping_to_msvc_kit_source_passes(self):
+        code, report = self.pair(source_path=PROJECT_PATH, function_name="msvc_kit::version::parse")
+        self.assertEqual(code, 0)
+        self.assertGreater(report["verified_project_source_mappings"], 0)
+
+    def test_relative_and_forward_slash_project_paths(self):
+        # A recorded path with forward slashes and a relative prefix must normalize.
+        rel = "src/main.rs"
+        code, report = self.pair(source_path=rel, source_root=PROJECT_ROOT)
+        self.assertEqual(code, 0)
+
+    def test_windows_case_insensitive_root(self):
+        code, report = self.pair(source_path="d:\\A\\MSVC-KIT-RS\\MSVC-KIT-RS\\SRC\\main.rs")
+        self.assertEqual(code, 0)
+
+
 class TestManifest(_FixtureTest):
     def _manifest(self, **kwargs):
         exe = self._write("sample.exe", _make_pe(kwargs.get("cv_guid", GUID_A),
                                                   kwargs.get("cv_age", 1),
                                                   kwargs.get("rdp_name", "symbols.pdb")))
-        pdb = self._write("symbols.pdb", _make_msf([
-            b"", _pdb_info(kwargs.get("pdb_guid", GUID_A), kwargs.get("pdb_age", 1)),
-            _tpi(6000),
-        ]))
+        pdb = self._write("symbols.pdb", _make_msf([b"", _pdb_info(kwargs.get("pdb_guid", GUID_A), kwargs.get("pdb_age", 1)),
+                                                    _tpi(6000)]))
         output = os.path.join(self.tmp.name, "manifest.json")
         code = symbols_manifest.main([
             "--exe", exe, "--pdb", pdb, "--tag", "v1.2.3", "--sha", "abc123",
