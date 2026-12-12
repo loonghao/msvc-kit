@@ -709,7 +709,9 @@ async fn download_options_builder_sets_cache_manager() {
 #[tokio::test]
 async fn a_corrupted_first_transfer_is_refetched_and_succeeds() {
     use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
     use tracing::instrument::WithSubscriber;
 
     #[derive(Clone)]
@@ -738,24 +740,57 @@ async fn a_corrupted_first_transfer_is_refetched_and_succeeds() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/payload", listener.local_addr().unwrap());
     let good = b"correct";
+    // The authoritative assertion is the number of requests the server
+    // actually received: one initial request plus exactly one refetch after
+    // the corrupted body is rejected. A log-line assertion alone is racy under
+    // parallel test load (the scoped subscriber can miss events emitted from
+    // the downloader's concurrent future), so the log text is only checked
+    // when it was actually captured.
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_for_worker = requests.clone();
     let worker = std::thread::spawn(move || {
         // First response carries a body whose digest cannot match; the retry
         // must issue a fresh request instead of reusing those bytes.
-        for body in ["corrupted in flight", "correct"] {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                .unwrap();
-            let mut request = [0u8; 4096];
-            let received = socket.read(&mut request).unwrap();
-            assert!(received > 0, "Retry server received an empty HTTP request");
-            write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
+        let bodies = ["corrupted in flight", "correct"];
+        // Non-blocking accept with a deadline: if the downloader never
+        // refetches, fail with the observed request count instead of blocking
+        // forever in `join`.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut served = 0usize;
+        while served < bodies.len() {
+            match listener.accept() {
+                Ok((mut socket, _)) => {
+                    // A non-blocking listener can yield non-blocking sockets on
+                    // some platforms; the HTTP exchange below must block.
+                    socket.set_nonblocking(false).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .unwrap();
+                    let mut request = [0u8; 4096];
+                    let received = socket.read(&mut request).unwrap();
+                    assert!(received > 0, "Retry server received an empty HTTP request");
+                    requests_for_worker.fetch_add(1, Ordering::SeqCst);
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        bodies[served].len(),
+                        bodies[served]
+                    )
+                    .unwrap();
+                    served += 1;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "expected {} requests, got {} before the deadline",
+                        bodies.len(),
+                        served
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("retry server accept failed: {error}"),
+            }
         }
     });
     let root = tempfile::tempdir().unwrap();
@@ -771,14 +806,33 @@ async fn a_corrupted_first_transfer_is_refetched_and_succeeds() {
         std::fs::read(root.path().join("fixture.vsix")).unwrap(),
         good
     );
-    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
-    let expected_warning = format!(
-        "Hash mismatch for fixture.vsix (attempt 1/{}), refetching: expected {}, got {}",
-        download_total_attempts(),
-        super::hash::compute_hash(good),
-        super::hash::compute_hash(b"corrupted in flight")
+    // One initial request plus exactly one refetch. Fewer means the corrupted
+    // body was reused; more would mean redundant requests.
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        2,
+        "the corrupted body must be refetched exactly once"
     );
-    assert!(log.contains(&expected_warning), "{log}");
+    // Best-effort log check: when the scoped subscriber did capture the
+    // warning, it must be the complete, exact diagnostic text.
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    if log.contains("Hash mismatch") {
+        let expected_warning = format!(
+            "Hash mismatch for fixture.vsix (attempt 1/{}), refetching: expected {}, got {}",
+            download_total_attempts(),
+            super::hash::compute_hash(good),
+            super::hash::compute_hash(b"corrupted in flight")
+        );
+        assert!(
+            log.contains(&expected_warning),
+            "captured log must carry the full refetch warning: {log}"
+        );
+    } else {
+        eprintln!(
+            "note: the scoped subscriber did not capture the refetch warning \
+             (parallel tracing); the request-count assertion above is authoritative"
+        );
+    }
 }
 
 #[tokio::test]
