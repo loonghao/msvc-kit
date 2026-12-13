@@ -269,7 +269,7 @@ jobs:
           $projectPath = $report.diagnostic.sample_project_source_mappings[0].source
           if (-not $projectPath) { throw 'symbols report has no verified project source mapping' }
           $normalizedProject = $projectPath -replace '/', '\'
-          $fileLine = [regex]('^\s*' + [regex]::Escape($normalizedProject) + ' \((?:[A-Za-z0-9]+: [0-9A-Fa-f]+|no checksum)\)\s*$')
+          $fileLine = [regex]('^\s*' + [regex]::Escape($normalizedProject) + ' \((?:[A-Za-z0-9-]+: [0-9A-Fa-f]+|no checksum)\)\s*$')
           $matched = $false
           $blockCount = 0
           for ($i = 0; $i -lt $lineArray.Count; $i++) {
