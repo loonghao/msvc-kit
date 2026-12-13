@@ -26,8 +26,10 @@ Mandatory verification stages (all must succeed):
     9. Require at least one procedure/function symbol.
     10. Require valid C13 source-line subsections.
     11. Require at least one function-to-source-line mapping.
-    12. Require at least one mapping into the checked-out msvc-kit source tree
-        (when --source-root is supplied).
+    12. Require at least one mapping into the checked-out msvc-kit ``src/``
+        subtree (when --source-root is supplied). Files outside ``src/`` --
+        tests, examples, benches, a root-level build.rs, dependency or
+        standard-library sources -- never satisfy this gate.
     13. Return success.
 
 Any failure in a mandatory stage returns a non-zero exit code and writes a
@@ -63,6 +65,7 @@ DEBUG_TYPE_CODEVIEW = 2
 CV_SIGNATURE_RSDS = b"RSDS"
 MSF7_SIGNATURE = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\x00\x00\x00"
 SOURCE_EXTS = (b".rs", b".cpp", b".cc", b".cxx", b".hpp", b".h")
+SOURCE_FILE_SUFFIXES = (".rs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp")
 
 # PDB identity and stream layout constants.
 PDB_INFO_STREAM = 1
@@ -581,66 +584,155 @@ def _parse_c13_lines(data, start, size):
     return blocks
 
 
-def _normalize_source_path(path):
-    """Normalize a PDB-recorded source path for Windows path comparison.
+def _split_source_path(path):
+    """Split a CodeView source path into normalized path components.
 
-    Handles mixed separators, drive letters, extended-length prefixes, relative
-    segments and case. Returns a Windows-style path with forward slashes removed
-    and "." / ".." components resolved; never resolves symlinks or touches disk.
+    Accepts Windows absolute paths (``D:\\a\\repo\\src\\main.rs``), POSIX
+    absolute paths (``/rustc/<hash>/library/core/src/lib.rs``), UNC paths and
+    relative paths (``src/main.rs``). Both separators are accepted and the
+    extended-length prefix is stripped.
+
+    Returns ``{"drive": "d:", "rooted": bool, "components": [...]}`` with
+    ``.`` components dropped and ``..`` resolved lexically, or ``None`` when
+    the path is empty, contains control characters, is drive-relative
+    (``C:src\\main.rs``), or traverses above its own root. Callers must treat
+    ``None`` as "not a project source": accepting an ambiguous path is exactly
+    how a dependency or external file could be mistaken for project code.
     """
-    if not isinstance(path, str) or not path:
-        return ""
-    value = path.replace("/", "\\")
-    if value.startswith("\\\\?\\"):
-        value = value[4:]
-    if value.startswith("UNC\\"):
-        value = "\\\\" + value[4:]
-    # Normalize drive letter case; keep UNC shares intact.
-    if len(value) >= 2 and value[1] == ":":
-        value = value[0].lower() + value[1:]
-    parts = []
+    if not isinstance(path, str):
+        return None
+    value = path.strip()
+    if not value or any(ord(c) < 0x20 for c in value):
+        return None
+    value = value.replace("/", "\\")
+    if value.startswith("\\\\?\\UNC\\"):
+        value = "\\\\" + value[len("\\\\?\\UNC\\"):]
+    elif value.startswith("\\\\?\\"):
+        value = value[len("\\\\?\\"):]
+    drive = ""
     rooted = value.startswith("\\")
-    for part in value.split("\\"):
-        if not part or part == ".":
+    if len(value) >= 2 and value[1] == ":" and value[0].isalpha():
+        # "C:foo" is relative to the process working directory on drive C: it
+        # has no defined meaning for a build artifact, so it is not accepted.
+        if len(value) < 3 or value[2] != "\\":
+            return None
+        drive = value[0].lower() + ":"
+        rooted = True
+        value = value[2:]
+    components = []
+    for component in value.split("\\"):
+        if not component or component == ".":
             continue
-        if part == "..":
-            if parts and parts[-1] != "..":
-                parts.pop()
+        if component == "..":
+            if not components:
+                # Traversal above the path's own root: reject instead of
+                # silently dropping the component.
+                return None
+            components.pop()
             continue
-        parts.append(part)
-    normalized = "\\".join(parts).lower()
-    return ("\\" if rooted else "") + normalized
+        components.append(component)
+    return {"drive": drive, "rooted": rooted, "components": components}
+
+
+def _join_source_path(parsed):
+    """Render a parsed path back to a normalized (not lower-cased) string."""
+    prefix = parsed["drive"]
+    if parsed["rooted"]:
+        prefix += "\\"
+    return prefix + "\\".join(parsed["components"])
+
+
+def _within(child, parent):
+    """True when real path *child* is inside *parent* (case-aware per OS)."""
+    try:
+        return os.path.commonpath(
+            [os.path.normcase(child), os.path.normcase(parent)]
+        ) == os.path.normcase(parent)
+    except ValueError:
+        # Different drives/roots: cannot be a subtree.
+        return False
 
 
 def _is_project_source(source, source_root):
-    """Return True when source lies under source_root/src (or source_root)."""
+    """Return True only when *source* is a source file under ``<root>/src``.
+
+    The project-source gate accepts just the checkout's ``src/`` subtree: a
+    mapping into ``tests/``, ``examples/``, ``benches/``, a root-level
+    ``build.rs`` or any other file outside ``src/`` does not prove the shipped
+    program carries usable debug information. Absolute standard-library,
+    cargo-registry and arbitrary external paths are rejected by the same
+    normalized component-boundary comparison, so a shared suffix such as
+    ``src/lib.rs`` can never turn a dependency path into a project path.
+
+    Relative CodeView paths are resolved against the checkout root. When the
+    checkout exists on this machine the candidate is additionally resolved
+    with ``os.path.realpath`` so a symlinked source file (or a symlinked
+    ``src`` directory) cannot smuggle an external file into the accepted
+    tree; a real path that escapes the project fails closed.
+    """
     if not source_root:
         return False
-    src = _normalize_source_path(source)
-    root = _normalize_source_path(source_root)
-    if not src or not root:
+    parsed = _split_source_path(source)
+    root = _split_source_path(source_root)
+    if parsed is None or root is None or not root["components"]:
         return False
-    # Only source-code files count.
-    if not src.endswith((".rs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp")):
+    parts = parsed["components"]
+    if not parts or not parts[-1].lower().endswith(SOURCE_FILE_SUFFIXES):
         return False
-    # Relative source paths (e.g. "src/main.rs") are relative to the checkout
-    # root. POSIX absolute paths such as "/rustc/..." are NOT relative and must
-    # never be reinterpreted against a Windows checkout root.
-    is_absolute = (
-        (len(src) >= 2 and src[1] == ":")
-        or src.startswith("\\")
-        or (len(source) >= 1 and source[0] in ("/", "\\"))
-    )
-    if not is_absolute:
-        src = root.rstrip("\\") + "\\" + src.lstrip("\\")
-    roots = [root]
-    src_part = root.rstrip("\\") + "\\src"
-    if src_part not in roots:
-        roots.append(src_part)
-    for candidate in roots:
-        if src.startswith(candidate.rstrip("\\") + "\\"):
+    root_parts = root["components"]
+    if parsed["rooted"] or parsed["drive"]:
+        # Absolute source: it must name the same root as the checkout, and the
+        # comparison stays component-wise. A dependency path that merely ends
+        # in "src/lib.rs" has a different root prefix and is rejected here.
+        if parsed["drive"] != root["drive"] or parsed["rooted"] != root["rooted"]:
+            return False
+        full_parts = parts
+    else:
+        # Relative CodeView path (e.g. "src/main.rs"): relative to the root.
+        full_parts = root_parts + parts
+    depth = len(root_parts)
+    if len(full_parts) < depth + 2:
+        return False  # nothing below <root>/src
+    if [part.lower() for part in full_parts[:depth]] != [part.lower() for part in root_parts]:
+        return False
+    if full_parts[depth].lower() != "src":
+        return False
+    return _resolves_inside_project(source_root, parsed, parts)
+
+
+def _resolves_inside_project(source_root, parsed, parts):
+    """Reject a candidate whose real path (symlinks resolved) escapes src/.
+
+    The lexical component check has already established that the normalized
+    path points at ``<root>/src``. This second check only applies when the
+    checkout exists on the verifying machine: a real path outside the real
+    ``<root>/src`` means a symlink is standing in for project source, so the
+    mapping is rejected. When the recorded path does not exist locally (for
+    example a PDB produced on another runner) the lexical verdict stands.
+    """
+    try:
+        real_root = os.path.realpath(source_root)
+    except (OSError, ValueError):
+        return False
+    if not os.path.isdir(real_root):
+        return True
+    real_src = os.path.realpath(os.path.join(real_root, "src"))
+    if not _within(real_src, real_root):
+        return False
+    if parsed["rooted"] or parsed["drive"]:
+        candidate = _join_source_path({"drive": parsed["drive"],
+                                       "rooted": parsed["rooted"],
+                                       "components": parts})
+    else:
+        candidate = os.path.join(source_root, *parts)
+    candidate = candidate.replace("\\", os.sep)
+    try:
+        if not os.path.exists(candidate):
             return True
-    return False
+        real_candidate = os.path.realpath(candidate)
+    except (OSError, ValueError):
+        return False
+    return _within(real_candidate, real_src)
 
 
 def validate_debug_content(pdb_path, source_root=None):
@@ -971,8 +1063,8 @@ def verify(exe_path, explicit_pdb=None, json_path=None, min_tpi_records=5000,
     if diag["verified_project_source_mappings"] == 0:
         return _fail(
             report, json_path, "no_project_mapping",
-            "no verified C13 function/source-line mapping belongs to the checked-out "
-            f"msvc-kit source tree under {source_root!r}",
+            "no verified C13 function/source-line mapping belongs to the "
+            f"checked-out msvc-kit src/ tree under {source_root!r}",
             EXIT_NO_PROJECT_MAPPING,
         )
 

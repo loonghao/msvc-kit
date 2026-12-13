@@ -470,6 +470,220 @@ class TestDbiContent(_FixtureTest):
         self.assertEqual(code, 0)
 
 
+class TestProjectSourceScope(_FixtureTest):
+    """Only files in the checkout's ``src/`` tree satisfy the project gate.
+
+    Each fixture synthesizes a real PROCSYM32 -> C13 FileChecksums -> Lines
+    chain, so a rejection here is the project-scope rule rejecting a genuinely
+    mapped function/line, not a filename comparison.
+    """
+
+    def assert_accepted(self, source, source_root=PROJECT_ROOT):
+        code, report = self.pair(source_path=source, source_root=source_root)
+        self.assertEqual(code, 0, report.get("message"))
+        self.assertEqual(report["verdict"], "ok")
+        self.assertEqual(report["diagnostic"]["verified_source_line_mappings"], 1)
+        self.assertGreater(report["diagnostic"]["verified_project_source_mappings"], 0)
+
+    def assert_rejected(self, source, source_root=PROJECT_ROOT):
+        code, report = self.pair(source_path=source, source_root=source_root)
+        self.assertEqual(code, symbols_check.EXIT_NO_PROJECT_MAPPING, report.get("message"))
+        self.assertEqual(report["verdict"], "no_project_mapping")
+        # The PDB contains valid functions and a verified function->line
+        # mapping; only the project-source scope rejects the file.
+        self.assertGreater(report["diagnostic"]["verified_source_line_mappings"], 0)
+        self.assertEqual(report["diagnostic"]["verified_project_source_mappings"], 0)
+
+    # ---- accepted -----------------------------------------------------
+    def test_valid_mapping_into_src_main_rs(self):
+        self.assert_accepted(PROJECT_PATH)
+
+    def test_valid_mapping_into_src_bin_msvc_kit_rs(self):
+        self.assert_accepted(PROJECT_ROOT + "\\src\\bin\\msvc-kit.rs")
+
+    def test_valid_relative_source_path(self):
+        self.assert_accepted("src\\main.rs")
+
+    def test_valid_relative_forward_slash_source_path(self):
+        self.assert_accepted("src/main.rs")
+
+    def test_valid_windows_absolute_forward_slashes(self):
+        self.assert_accepted(PROJECT_ROOT.replace("\\", "/") + "/src/main.rs")
+
+    def test_valid_windows_absolute_case_insensitive(self):
+        self.assert_accepted(PROJECT_ROOT.upper() + "\\SRC\\MAIN.RS")
+
+    def test_dot_segments_are_normalized(self):
+        self.assert_accepted(PROJECT_ROOT + "\\src\\..\\src\\main.rs")
+
+    def test_mapping_carries_real_function_address_and_line(self):
+        code, report = self.pair(
+            source_path=PROJECT_ROOT + "\\src\\main.rs", line=321,
+        )
+        self.assertEqual(code, 0)
+        mapping = report["diagnostic"]["sample_project_source_mappings"][0]
+        self.assertEqual(mapping["function"], "msvc_kit::main")
+        self.assertEqual(mapping["line"], 321)
+        self.assertEqual(mapping["segment"], SEG)
+        self.assertEqual(mapping["offset"], CODE_OFFSET)
+
+    # ---- rejected -----------------------------------------------------
+    def test_tests_directory_rejected(self):
+        self.assert_rejected(PROJECT_ROOT + "\\tests\\example.rs")
+
+    def test_examples_directory_rejected(self):
+        self.assert_rejected(PROJECT_ROOT + "\\examples\\example.rs")
+
+    def test_benches_directory_rejected(self):
+        self.assert_rejected(PROJECT_ROOT + "\\benches\\example.rs")
+
+    def test_root_level_build_rs_rejected(self):
+        self.assert_rejected(PROJECT_ROOT + "\\build.rs")
+
+    def test_other_file_under_repository_root_rejected(self):
+        self.assert_rejected(PROJECT_ROOT + "\\scripts\\helper.rs")
+
+    def test_src_prefixed_directory_rejected(self):
+        self.assert_rejected(PROJECT_ROOT + "\\srcx\\main.rs")
+
+    def test_rust_standard_library_source_rejected(self):
+        self.assert_rejected(
+            "/rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/str/mod.rs"
+        )
+
+    def test_cargo_registry_source_rejected(self):
+        self.assert_rejected(
+            "C:\\Users\\runneradmin\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f"
+            "\\serde-1.0.0\\src\\lib.rs"
+        )
+
+    def test_absolute_path_outside_checkout_rejected(self):
+        self.assert_rejected("C:\\temp\\msvc-kit-rs\\src\\main.rs")
+
+    def test_sibling_checkout_with_shared_prefix_rejected(self):
+        self.assert_rejected("D:\\a\\msvc-kit-rs\\msvc-kit-rs-copy\\src\\main.rs")
+
+    def test_external_path_embedding_project_directory_rejected(self):
+        self.assert_rejected("C:\\mirror\\" + PROJECT_ROOT + "\\src\\main.rs")
+
+    def test_traversal_out_of_src_rejected(self):
+        self.assert_rejected("src\\..\\..\\outside.rs")
+
+    def test_traversal_out_of_repository_rejected(self):
+        self.assert_rejected("..\\..\\outside.rs")
+
+    def test_absolute_traversal_out_of_src_rejected(self):
+        self.assert_rejected(PROJECT_ROOT + "\\src\\..\\..\\outside.rs")
+
+    def test_drive_relative_path_rejected(self):
+        self.assert_rejected("D:src\\main.rs")
+
+
+class TestProjectSourcePathRules(unittest.TestCase):
+    """Direct path-normalization rules behind ``_is_project_source``."""
+
+    ROOT = PROJECT_ROOT
+
+    def test_accepts_only_normalized_src_subtree(self):
+        for path in (
+            "D:\\a\\msvc-kit-rs\\msvc-kit-rs\\src\\main.rs",
+            "D:/a/msvc-kit-rs/msvc-kit-rs/src/main.rs",
+            "d:\\A\\MSVC-KIT-RS\\MSVC-KIT-RS\\SRC\\BIN\\MSVC-KIT.RS",
+            "\\\\?\\D:\\a\\msvc-kit-rs\\msvc-kit-rs\\src\\main.rs",
+            "src\\main.rs",
+            "src/bin/msvc-kit.rs",
+            ".\\src\\main.rs",
+            "src\\nested\\..\\main.rs",
+            "D:\\a\\msvc-kit-rs\\msvc-kit-rs\\src\\..\\src\\main.rs",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(symbols_check._is_project_source(path, self.ROOT))
+
+    def test_rejects_everything_outside_src(self):
+        for path in (
+            "D:\\a\\msvc-kit-rs\\msvc-kit-rs\\build.rs",
+            "D:\\a\\msvc-kit-rs\\msvc-kit-rs\\tests\\example.rs",
+            "D:\\a\\msvc-kit-rs\\msvc-kit-rs\\examples\\example.rs",
+            "D:\\a\\msvc-kit-rs\\msvc-kit-rs\\benches\\example.rs",
+            "D:\\a\\msvc-kit-rs\\msvc-kit-rs\\srcx\\main.rs",
+            "D:\\a\\msvc-kit-rs\\msvc-kit-rs\\src\\main.txt",
+            "D:\\a\\msvc-kit-rs\\msvc-kit-rs\\src\\..\\..\\outside.rs",
+            "src\\..\\..\\outside.rs",
+            "..\\src\\main.rs",
+            "C:\\Users\\runneradmin\\.cargo\\registry\\src\\serde-1.0.0\\src\\lib.rs",
+            "/rustc/abc/library/core/src/str/mod.rs",
+            "C:\\temp\\msvc-kit-rs\\src\\main.rs",
+            "D:\\a\\msvc-kit-rs\\msvc-kit-rs-copy\\src\\main.rs",
+            "D:src\\main.rs",
+            "",
+            None,
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(symbols_check._is_project_source(path, self.ROOT))
+
+    def test_posix_absolute_project_path(self):
+        root = "/home/runner/work/msvc-kit-rs/msvc-kit-rs"
+        self.assertTrue(symbols_check._is_project_source(root + "/src/main.rs", root))
+        self.assertFalse(
+            symbols_check._is_project_source("/home/runner/work/other/src/main.rs", root)
+        )
+
+    def test_unc_checkout_paths(self):
+        root = "\\\\server\\share\\msvc-kit-rs"
+        self.assertTrue(symbols_check._is_project_source(root + "\\src\\main.rs", root))
+        self.assertFalse(
+            symbols_check._is_project_source("\\\\other\\share\\msvc-kit-rs\\src\\main.rs", root)
+        )
+
+    def test_missing_source_root_rejects_everything(self):
+        self.assertFalse(symbols_check._is_project_source("src\\main.rs", ""))
+        self.assertFalse(symbols_check._is_project_source("src\\main.rs", None))
+
+
+class TestProjectSourceSymlinks(unittest.TestCase):
+    """Symlinks may not smuggle external files into the accepted src tree."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _symlink_or_skip(self, target, link, is_dir=False):
+        try:
+            os.symlink(target, link, target_is_directory=is_dir)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink creation is not permitted on this host")
+
+    def test_symlinked_source_file_outside_src_rejected(self):
+        root = os.path.join(self.tmp.name, "repo")
+        os.makedirs(os.path.join(root, "src"))
+        outside = os.path.join(self.tmp.name, "outside.rs")
+        with open(outside, "w", encoding="utf-8") as f:
+            f.write("fn main() {}\n")
+        link = os.path.join(root, "src", "evil.rs")
+        self._symlink_or_skip(outside, link)
+        self.assertFalse(symbols_check._is_project_source(link, root))
+        self.assertFalse(symbols_check._is_project_source("src\\evil.rs", root))
+
+    def test_real_source_file_inside_src_accepted(self):
+        root = os.path.join(self.tmp.name, "repo")
+        os.makedirs(os.path.join(root, "src"))
+        real = os.path.join(root, "src", "main.rs")
+        with open(real, "w", encoding="utf-8") as f:
+            f.write("fn main() {}\n")
+        self.assertTrue(symbols_check._is_project_source(real, root))
+        self.assertTrue(symbols_check._is_project_source("src\\main.rs", root))
+
+    def test_symlinked_src_directory_escaping_checkout_rejected(self):
+        root = os.path.join(self.tmp.name, "repo")
+        os.makedirs(root)
+        outside_src = os.path.join(self.tmp.name, "outside_src")
+        os.makedirs(outside_src)
+        with open(os.path.join(outside_src, "main.rs"), "w", encoding="utf-8") as f:
+            f.write("fn main() {}\n")
+        self._symlink_or_skip(outside_src, os.path.join(root, "src"), is_dir=True)
+        self.assertFalse(symbols_check._is_project_source("src\\main.rs", root))
+
+
 class TestManifest(_FixtureTest):
     def _manifest(self, **kwargs):
         exe = self._write("sample.exe", _make_pe(kwargs.get("cv_guid", GUID_A),
