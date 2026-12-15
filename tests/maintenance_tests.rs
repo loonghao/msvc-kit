@@ -1744,10 +1744,15 @@ async fn successful_multi_manifest_cleanup_keeps_file_until_last_owner() {
 #[tokio::test]
 async fn retry_after_last_owner_failure_converges_and_is_idempotent() {
     let fx = MultiInstallFixture::new();
-    let a = fx
-        .install("pkg.a", &[(SHARED, b"shared-bytes"), (A_ONLY, b"a-bytes")])
-        .await;
+    // Both installs carry ONLY the shared path. The first manifest to run sees
+    // another claimant and attempts no deletion; the second is the last owner
+    // and performs the first (injected-failure) deletion whichever one it is.
+    let a = fx.install("pkg.a", &[(SHARED, b"shared-bytes")]).await;
     let b = fx.install("pkg.b", &[(SHARED, b"shared-bytes")]).await;
+    // An unrecorded file must never be touched, on any platform/order.
+    let sentinel = "VC/Tools/MSVC/14.45.1/unrecorded-note.txt";
+    std::fs::create_dir_all(fx.path(sentinel).parent().unwrap()).unwrap();
+    std::fs::write(fx.path(sentinel), b"do not touch").unwrap();
     let armed = std::sync::atomic::AtomicBool::new(false);
 
     let report = clean_installation_hooked(
@@ -1767,8 +1772,28 @@ async fn retry_after_last_owner_failure_converges_and_is_idempotent() {
     .unwrap();
     assert_eq!(report.incomplete.len(), 1, "{report:?}");
 
-    // A's unique file was resolved by A's own clean; it stays gone.
-    assert!(!fx.path(A_ONLY).exists());
+    // The failed last owner is the only manifest left; the other install
+    // resolved its shared claim and was retired.
+    let manifests = fx.manifests();
+    assert_eq!(manifests.len(), 1, "{manifests:?}");
+    let last_owner = &manifests[0];
+    assert!(
+        last_owner == &a || last_owner == &b,
+        "unexpected manifest: {last_owner}"
+    );
+    let shared_install = if last_owner == &a { &b } else { &a };
+    assert!(fx.path(SHARED).exists(), "failed deletion leaves the file");
+    assert_eq!(
+        std::fs::read(fx.path(sentinel)).unwrap(),
+        b"do not touch",
+        "unrecorded file must be untouched"
+    );
+    let entry = ownership_entry_for(&fx.root, SHARED).expect("claim must exist");
+    let claims = claim_ids(&entry);
+    assert!(!claims.contains(shared_install), "{claims:?}");
+    assert!(claims.contains(last_owner), "{claims:?}");
+
+    // Retry with no injected failure converges.
     let retry = clean_installation(&fx.root, &CleanSelection::All)
         .await
         .unwrap();
@@ -1780,7 +1805,12 @@ async fn retry_after_last_owner_failure_converges_and_is_idempotent() {
         "no residual shared claim: {:?}",
         fx.ownership()
     );
-    // No unrelated claim was created for the failed path's owner.
+    assert_eq!(
+        std::fs::read(fx.path(sentinel)).unwrap(),
+        b"do not touch",
+        "unrecorded file must remain untouched after retry"
+    );
+    // No ownership claim survives for either install.
     for entry in fx.ownership()["entries"].as_array().unwrap() {
         assert!(!claim_ids(entry).contains(&a), "A's claim must stay gone");
         assert!(
