@@ -1,6 +1,5 @@
 //! msvc-kit CLI - Portable MSVC Build Tools installer and manager
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 
@@ -1215,17 +1214,14 @@ async fn run() -> anyhow::Result<()> {
 
             if plan.request.include_msvc {
                 println!("Applying plan: downloading MSVC payloads...");
-                let mut msvc_info = download_msvc(&options).await?;
-                msvc_kit::verify_downloaded_against_plan(
-                    "msvc",
-                    &msvc_info.downloaded_files,
-                    &plan,
-                )
-                .await?;
+                let (mut msvc_info, msvc_digests) =
+                    msvc_kit::downloader::download_msvc_with_digests(&options).await?;
                 println!("Extracting MSVC packages...");
-                msvc_kit::installer::extract_and_finalize_msvc_with_digests_and_profile(
+                msvc_kit::installer::apply_download_with_plan(
+                    "msvc",
                     &mut msvc_info,
-                    &HashMap::new(),
+                    &msvc_digests,
+                    &plan,
                     prune,
                 )
                 .await?;
@@ -1256,13 +1252,14 @@ async fn run() -> anyhow::Result<()> {
 
             if plan.request.include_sdk {
                 println!("Applying plan: downloading Windows SDK payloads...");
-                let sdk_info = download_sdk(&options).await?;
-                msvc_kit::verify_downloaded_against_plan("sdk", &sdk_info.downloaded_files, &plan)
-                    .await?;
+                let (mut sdk_info, sdk_digests) =
+                    msvc_kit::downloader::download_sdk_with_digests(&options).await?;
                 println!("Extracting Windows SDK packages...");
-                msvc_kit::installer::extract_and_finalize_sdk_with_digests_and_profile(
-                    &sdk_info,
-                    &HashMap::new(),
+                msvc_kit::installer::apply_download_with_plan(
+                    "sdk",
+                    &mut sdk_info,
+                    &sdk_digests,
+                    &plan,
                     prune,
                 )
                 .await?;

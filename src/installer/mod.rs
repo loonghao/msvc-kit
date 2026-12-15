@@ -406,6 +406,91 @@ impl InstallInfo {
     }
 }
 
+/// Validate the downloader-provided digest map against the plan-pinned
+/// payloads before extraction. Every downloaded file must have exactly one
+/// official digest entry, and that entry must equal the corresponding plan
+/// digest. A missing, ambiguous, or disagreeing entry fails closed.
+pub fn validate_plan_digests(
+    component: &str,
+    downloaded_files: &[PathBuf],
+    digests: &std::collections::HashMap<PathBuf, String>,
+    plan: &InstallPlanDocument,
+) -> Result<()> {
+    let planned: Vec<&plan::PlanPayload> = plan
+        .resolved
+        .payloads
+        .iter()
+        .filter(|payload| payload.component == component)
+        .collect();
+    if downloaded_files.len() != planned.len() {
+        return Err(crate::error::MsvcKitError::Other(format!(
+            "Install plan mismatch for {component}: downloaded {} files but the plan pins {}",
+            downloaded_files.len(),
+            planned.len()
+        )));
+    }
+    for file in downloaded_files {
+        let name = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let payload = planned
+            .iter()
+            .find(|payload| payload.file_name == name)
+            .ok_or_else(|| {
+                crate::error::MsvcKitError::Other(format!(
+                    "Install plan mismatch for {component}: downloaded file {name:?} is not pinned by the plan"
+                ))
+            })?;
+        let expected_sha = payload.sha256.as_deref().ok_or_else(|| {
+            crate::error::MsvcKitError::Other(format!(
+                "Install plan payload {name} has no digest to verify against"
+            ))
+        })?;
+        let matches: Vec<&String> = digests
+            .iter()
+            .filter(|(key, _)| *key == file || key.file_name() == file.file_name())
+            .map(|(_, digest)| digest)
+            .collect();
+        if matches.len() != 1 {
+            return Err(crate::error::MsvcKitError::Other(format!(
+                "Install plan payload {name}: expected exactly one official downloader digest, found {}",
+                matches.len()
+            )));
+        }
+        if !matches[0].eq_ignore_ascii_case(expected_sha) {
+            return Err(crate::error::MsvcKitError::Other(format!(
+                "Install plan payload {name}: downloader digest {} disagrees with plan digest {}",
+                matches[0], expected_sha
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Shared execution boundary for CLI `plan apply`: verify downloaded bytes
+/// and downloader-provided official digests against the plan, then extract
+/// through the digest-aware transaction path. Both the CLI and regression
+/// tests call this helper so the tested path is the production path.
+#[doc(hidden)]
+pub async fn apply_download_with_plan(
+    component: &str,
+    info: &mut InstallInfo,
+    digests: &std::collections::HashMap<PathBuf, String>,
+    plan: &InstallPlanDocument,
+    profile: crate::installer::pruning::PruningProfile,
+) -> Result<()> {
+    verify_downloaded_against_plan(component, &info.downloaded_files, plan).await?;
+    validate_plan_digests(component, &info.downloaded_files, digests, plan)?;
+    match component {
+        "msvc" => extract_and_finalize_msvc_with_digests_and_profile(info, digests, profile).await,
+        "sdk" => extract_and_finalize_sdk_with_digests_and_profile(info, digests, profile).await,
+        other => Err(crate::error::MsvcKitError::Other(format!(
+            "Unsupported apply component {other:?}"
+        ))),
+    }
+}
+
 /// Extract MSVC packages and finalize InstallInfo with actual version
 ///
 /// This function:

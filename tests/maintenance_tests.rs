@@ -1888,3 +1888,92 @@ async fn mixed_resolution_drops_only_the_successful_claim() {
         "journal must record the failed path: {journal}"
     );
 }
+
+/// Create a directory reparse point at `link`: a Windows directory junction
+/// (`mklink /J`, no elevation needed) or a Unix directory symlink. Returns
+/// false when the platform refuses to create it; the caller reports the
+/// prerequisite failure rather than silently skipping the assertion.
+fn make_directory_link(link: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (link, target);
+        false
+    }
+}
+
+/// P1: a junction on an intermediate parent directory of a recorded file
+/// must not be traversed by `clean`. The outside sentinel has the exact bytes
+/// and digest recorded in the installed manifest, so the test can only pass
+/// through the reparse guard, never through a digest mismatch. Manifest and
+/// ownership claims remain for a retry, and the result is not "fully clean".
+#[tokio::test]
+async fn clean_refuses_parent_directory_junction_and_preserves_outside_sentinel() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+
+    // The installed manifest records FILE_A with the digest of `cl-bytes`.
+    // Put those exact bytes outside the root behind a parent-directory link.
+    let outside_root = fixture._guard.path().join("outside-root");
+    let sentinel = outside_root.join(FILE_A);
+    std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+    std::fs::write(&sentinel, b"cl-bytes").unwrap();
+
+    let vc = fixture.path("VC");
+    std::fs::remove_dir_all(&vc).unwrap();
+    assert!(
+        make_directory_link(&vc, &outside_root),
+        "cannot create a directory junction/symlink; Windows needs mklink /J \
+         support (no elevation) and Unix needs symlink support"
+    );
+
+    let ownership_before = std::fs::read(transaction::ownership_path(&fixture.root)).unwrap();
+    let manifest_dir = fixture.root.join(".msvc-kit").join("installed-manifests");
+    let manifest_path = std::fs::read_dir(&manifest_dir)
+        .unwrap()
+        .next()
+        .expect("fixture install writes one manifest")
+        .unwrap()
+        .path();
+    let manifest_before = std::fs::read(&manifest_path).unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_before).unwrap();
+    let install_id = manifest["install_id"].as_str().unwrap().to_string();
+
+    let report = clean_installation(&fixture.root, &CleanSelection::All)
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"cl-bytes");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|error| error.contains("reparse point")),
+        "the intermediate junction must be reported: {report:?}"
+    );
+    assert!(
+        report.incomplete.contains(&install_id),
+        "the install must be reported incomplete, not fully cleaned: {report:?}"
+    );
+    assert!(report.manifests_removed.is_empty());
+    assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_before);
+    assert_eq!(
+        std::fs::read(transaction::ownership_path(&fixture.root)).unwrap(),
+        ownership_before
+    );
+}
