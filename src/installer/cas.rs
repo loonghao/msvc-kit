@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::downloader::hash::compute_file_hash;
 use crate::error::{MsvcKitError, Result};
+use crate::installer::secure_fs::{EntryKind, SecureRoot, VerifiedRemoval};
 use crate::storage::atomic_write;
 
 pub(crate) const BLOBS_DIR: &str = "blobs/sha256";
@@ -58,6 +59,10 @@ pub struct BlobPins {
 #[derive(Debug, Clone)]
 pub struct BlobStore {
     root: PathBuf,
+    /// Handle-anchored view of `root`. Every traversal and deletion in the
+    /// store is relative to these handles, so a symlink or junction planted in
+    /// the blob tree can never redirect an operation outside the cache root.
+    secure: Arc<SecureRoot>,
     db: Arc<Database>,
 }
 
@@ -65,10 +70,20 @@ impl BlobStore {
     /// Open (or create) the store under `root` (e.g. the configured cache
     /// directory). Layout: `blobs/sha256/<xx>/`, `partial/`, `quarantine/`,
     /// `cache.redb`, `pins.json`.
+    ///
+    /// Fails closed when the cache root or any store directory component is a
+    /// reparse point: the store refuses to adopt an anchored tree it cannot
+    /// prove stays inside the root.
     pub fn open(root: &Path) -> Result<Self> {
-        std::fs::create_dir_all(root.join(BLOBS_DIR))?;
-        std::fs::create_dir_all(root.join(PARTIAL_DIR))?;
-        std::fs::create_dir_all(root.join(QUARANTINE_DIR))?;
+        std::fs::create_dir_all(root)?;
+        let secure = Arc::new(SecureRoot::open(root)?);
+        // Create (or verify) each store directory through no-follow handles.
+        // `ensure_dir` refuses a component that is a reparse point, so a
+        // planted `blobs` or `blobs/sha256` link is rejected here instead of
+        // being followed by later enumeration/deletion.
+        secure.ensure_dir(Path::new(BLOBS_DIR))?;
+        secure.ensure_dir(Path::new(PARTIAL_DIR))?;
+        secure.ensure_dir(Path::new(QUARANTINE_DIR))?;
         let db_path = root.join(INDEX_FILE);
         let db = if db_path.exists() {
             Database::builder()
@@ -99,6 +114,7 @@ impl BlobStore {
         }
         Ok(Self {
             root: root.to_path_buf(),
+            secure,
             db: Arc::new(db),
         })
     }
@@ -353,20 +369,64 @@ impl BlobStore {
         self.save_pins(&pins)
     }
 
-    /// Enumerate all blob digests present in the store.
+    /// Enumerate all blob digests present in the store. Traversal is
+    /// handle-relative and never follows a reparse point.
     pub fn list_blobs(&self) -> Result<Vec<(String, u64)>> {
-        list_blobs_at(&self.root)
+        list_blobs_secure(&self.secure)
     }
 
     /// Mark-and-sweep garbage collection (spec 06 §2.6). Dry run reports
     /// what would be removed without touching anything. Never follows
-    /// symlinks out of the cache root and never sweeps pinned blobs.
+    /// symlinks or junctions out of the cache root and never sweeps pinned
+    /// blobs.
     pub async fn gc(&self, dry_run: bool) -> Result<GcReport> {
-        let root = self.root.clone();
+        self.gc_hooked(dry_run, &GcFaultHook::none()).await
+    }
+
+    /// Like [`Self::gc`] with a test-only fault hook at the deletion boundary.
+    /// Hidden from the generated docs: this is not a supported public API.
+    #[doc(hidden)]
+    pub async fn gc_hooked(&self, dry_run: bool, faults: &GcFaultHook) -> Result<GcReport> {
+        let secure = self.secure.clone();
         let db = self.db.clone();
-        tokio::task::spawn_blocking(move || gc_sync(&root, &db, dry_run))
+        let hook = faults.before_delete.clone();
+        tokio::task::spawn_blocking(move || gc_sync(&secure, &db, dry_run, hook))
             .await
             .map_err(|error| MsvcKitError::Database(error.to_string()))?
+    }
+}
+
+/// Test-only fault injection for the CAS sweep.
+///
+/// Registers a deterministic side effect immediately before the
+/// identity-checked blob deletion. Returning `Err` aborts that deletion, so a
+/// cleanup failure can be reproduced without timing assumptions. Production
+/// code uses [`GcFaultHook::none`].
+#[derive(Clone, Default)]
+pub struct GcFaultHook {
+    before_delete: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+}
+
+impl std::fmt::Debug for GcFaultHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GcFaultHook")
+            .field("has_before_delete", &self.before_delete.is_some())
+            .finish()
+    }
+}
+
+impl GcFaultHook {
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Runs immediately before each identity-checked blob deletion. Returning
+    /// `Err` aborts that deletion as an operational failure. Test-only.
+    #[doc(hidden)]
+    pub fn before_delete(action: impl Fn() -> Result<()> + Send + Sync + 'static) -> Self {
+        Self {
+            before_delete: Some(Arc::new(action)),
+        }
     }
 }
 
@@ -389,20 +449,32 @@ pub struct GcReport {
 }
 
 /// Synchronous mark-and-sweep body (runs on the blocking pool).
-fn gc_sync(root: &Path, db: &Database, dry_run: bool) -> Result<GcReport> {
+///
+/// Every path operation is relative to the store's opened directory handles:
+/// enumeration uses [`SecureRoot::list_dir`] (no-follow), the candidate's
+/// size/digest/mtime are read from one opened handle, and the deletion is
+/// identity-checked against that same handle. A static reparse point anywhere
+/// in `blobs/sha256/...` therefore cannot redirect the sweep, and a
+/// replace-after-check race surfaces as `Substituted`/`NotRegular` instead of
+/// deleting the replacement.
+fn gc_sync(
+    secure: &SecureRoot,
+    db: &Database,
+    dry_run: bool,
+    hook: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+) -> Result<GcReport> {
     // Fail closed: a corrupt/unreadable pins.json must abort GC in both
     // dry-run and apply modes. Treating it as "no pins" would sweep blobs
     // that are still referenced by an install/plan/lock.
-    let pins: BlobPins = match std::fs::read(root.join(PINS_FILE)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+    let pins: BlobPins = match secure.read_file(Path::new(PINS_FILE))? {
+        Some(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
             MsvcKitError::Database(format!(
                 "pins.json is corrupt ({}): {} - refusing to GC",
-                root.join(PINS_FILE).display(),
+                secure.path().join(PINS_FILE).display(),
                 error
             ))
         })?,
-        Err(ref io_error) if io_error.kind() == std::io::ErrorKind::NotFound => BlobPins::default(),
-        Err(error) => return Err(MsvcKitError::Io(error)),
+        None => BlobPins::default(),
     };
     let now = chrono::Utc::now().timestamp();
     let mut report = GcReport::default();
@@ -436,15 +508,35 @@ fn gc_sync(root: &Path, db: &Database, dry_run: bool) -> Result<GcReport> {
         }
     }
 
-    for (digest, size) in list_blobs_at(root)? {
-        let blob = blob_path_at(root, &digest);
+    let hook_ref = hook
+        .as_deref()
+        .map(|action| action as &dyn Fn() -> Result<()>);
+    for (digest, _) in list_blobs_secure(secure)? {
         if referenced.contains(&digest) {
             continue;
         }
-        let age_ok = std::fs::metadata(&blob)
-            .and_then(|meta| meta.modified())
+        let blob = blob_relative(&digest);
+        // Open the candidate once: size, digest, mtime and identity all come
+        // from this handle, never from a re-resolved path.
+        let mut opened = match secure.open_read(&blob) {
+            Ok(Some(file)) => file,
+            // Vanished between listing and opening: nothing to sweep.
+            Ok(None) => continue,
+            Err(error) => {
+                report
+                    .errors
+                    .push(format!("Failed to inspect {digest}: {error}"));
+                continue;
+            }
+        };
+        let identity = opened.id;
+        let size = opened.len()?;
+        let modified = opened.modified()?;
+        let observed_sha256 = opened.hash()?;
+        drop(opened);
+        let age_ok = modified
+            .duration_since(std::time::UNIX_EPOCH)
             .ok()
-            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|age| now - age.as_secs() as i64 >= pins.min_age_seconds as i64)
             .unwrap_or(false);
         if !age_ok {
@@ -455,8 +547,8 @@ fn gc_sync(root: &Path, db: &Database, dry_run: bool) -> Result<GcReport> {
             report.swept.push((digest, size));
             continue;
         }
-        match std::fs::remove_file(&blob) {
-            Ok(()) => {
+        match secure.remove_verified_hooked(&blob, identity, &observed_sha256, hook_ref) {
+            Ok(VerifiedRemoval::Removed) => {
                 // Drop the index entry after the file is gone: a crash
                 // between the two leaves an entry for a missing blob, which
                 // reconciliation tolerates.
@@ -475,6 +567,21 @@ fn gc_sync(root: &Path, db: &Database, dry_run: bool) -> Result<GcReport> {
                     .map_err(|error| MsvcKitError::Database(error.to_string()))?;
                 report.swept.push((digest, size));
             }
+            // The name no longer resolved to the object we verified (or it is
+            // not a regular file). Never delete it; keep the index entry and
+            // surface the condition so a human can recover the cache.
+            Ok(VerifiedRemoval::Missing) => report
+                .needs_recovery
+                .push(format!("{digest}: vanished before deletion")),
+            Ok(VerifiedRemoval::Modified) => report
+                .needs_recovery
+                .push(format!("{digest}: bytes changed before deletion")),
+            Ok(VerifiedRemoval::NotRegular) => report
+                .needs_recovery
+                .push(format!("{digest}: not a regular file")),
+            Ok(VerifiedRemoval::Substituted) => report
+                .needs_recovery
+                .push(format!("{digest}: name was substituted")),
             Err(error) => report
                 .errors
                 .push(format!("Failed to remove {digest}: {error}")),
@@ -483,44 +590,52 @@ fn gc_sync(root: &Path, db: &Database, dry_run: bool) -> Result<GcReport> {
     Ok(report)
 }
 
-fn blob_path_at(root: &Path, digest: &str) -> PathBuf {
-    root.join(BLOBS_DIR).join(&digest[..2]).join(digest)
+/// Root-relative path of a blob (`blobs/sha256/<xx>/<digest>`).
+fn blob_relative(digest: &str) -> PathBuf {
+    Path::new(BLOBS_DIR).join(&digest[..2]).join(digest)
 }
 
-fn list_blobs_at(root: &Path) -> Result<Vec<(String, u64)>> {
-    // Only real directories and regular files are enumerated: a symlink or
-    // junction planted in the store must not redirect the sweep outside it,
-    // and a name whose shard does not match its first two hex chars is not a
-    // blob this store owns.
+/// Enumerate blobs through handle-relative, no-follow directory listings.
+///
+/// The `blobs` and `blobs/sha256` components are resolved by the secure layer,
+/// which opens each component with no-follow semantics; a reparse point at
+/// either level is rejected rather than followed. Shard entries that are not
+/// real directories (symlinks/junctions/files) and leaf entries that are not
+/// regular files are skipped, and a name whose shard does not match its first
+/// two hex chars is not a blob this store owns.
+fn list_blobs_secure(secure: &SecureRoot) -> Result<Vec<(String, u64)>> {
     let mut out = Vec::new();
-    let blobs = root.join(BLOBS_DIR);
-    let shards = match std::fs::read_dir(&blobs) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-        Err(error) => return Err(error.into()),
-    };
-    for shard in shards {
-        let shard = shard?;
-        let shard_meta = std::fs::symlink_metadata(shard.path())?;
-        if !shard_meta.is_dir() || shard_meta.file_type().is_symlink() {
+    let blobs = Path::new(BLOBS_DIR);
+    match secure.classify_kind(blobs) {
+        Ok(None) => return Ok(out),
+        Ok(Some(EntryKind::Dir)) => {}
+        Ok(Some(_)) => return Ok(out),
+        Err(error) => return Err(error),
+    }
+    for (shard_name, shard_kind) in secure.list_dir(blobs)? {
+        if shard_kind != EntryKind::Dir {
             continue;
         }
-        let shard_name = shard.file_name().to_string_lossy().to_ascii_lowercase();
-        for entry in std::fs::read_dir(shard.path())? {
-            let entry = entry?;
-            let meta = std::fs::symlink_metadata(entry.path())?;
-            if !meta.is_file() || meta.file_type().is_symlink() {
+        let shard_name = shard_name.to_string_lossy().to_ascii_lowercase();
+        let shard = blobs.join(&shard_name);
+        for (leaf_name, leaf_kind) in secure.list_dir(&shard)? {
+            if leaf_kind != EntryKind::File {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let name = leaf_name.to_string_lossy().to_ascii_lowercase();
             // 64 hex chars and the shard must be its first two chars.
             if name.len() != 64
-                || !name.bytes().all(|b| b.is_ascii_hexdigit())
+                || !name.bytes().all(|byte| byte.is_ascii_hexdigit())
                 || name[..2] != shard_name
             {
                 continue;
             }
-            out.push((name, meta.len()));
+            let relative = shard.join(&name);
+            let Some(mut opened) = secure.open_read(&relative)? else {
+                continue;
+            };
+            let size = opened.len()?;
+            out.push((name, size));
         }
     }
     out.sort();
@@ -757,5 +872,415 @@ mod tests {
             .map(|d| d.count())
             .unwrap_or(0);
         assert_eq!(partials, 0, "no leftover partial files");
+    }
+
+    // -------------------------------------------------------------------------
+    // GC must never follow a reparse point out of the cache root.
+    // -------------------------------------------------------------------------
+
+    /// Create a directory reparse point. Windows uses a junction (`mklink /J`,
+    /// no elevation required); Unix uses a symlink. Returns false when the
+    /// platform refuses link creation, so the caller can skip gracefully.
+    fn make_dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (link, target);
+            false
+        }
+    }
+
+    /// Create a file reparse point (plain symlink; also valid on Windows in
+    /// most environments where junctions work for the shard-level tests).
+    fn make_file_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (link, target);
+            false
+        }
+    }
+
+    /// An outside tree shaped exactly like a blob store, so a link planted at
+    /// any store level resolves to a valid `sha256/<xx>/<digest>` victim that
+    /// the sweep must never delete. Returns `(outside_root, digest, victim)`.
+    fn planted_outside_blob(guard: &tempfile::TempDir) -> (PathBuf, String, PathBuf) {
+        let outside = guard.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let bytes = b"do not delete me - outside the cache root";
+        std::fs::write(outside.join("victim.txt"), bytes).unwrap();
+        let digest = {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(bytes);
+            hex::encode(hasher.finalize())
+        };
+        let shard = &digest[..2];
+        std::fs::create_dir_all(outside.join("sha256").join(shard)).unwrap();
+        let victim = outside.join("sha256").join(shard).join(&digest);
+        std::fs::write(&victim, bytes).unwrap();
+        (outside, digest, victim)
+    }
+
+    /// Import one blob and age it out of the retention window so the sweep
+    /// considers it a candidate.
+    async fn aged_unreferenced_blob(store: &BlobStore, guard: &tempfile::TempDir) -> String {
+        let source = write_source(guard.path(), "aged.vsix", b"aged blob");
+        let ImportOutcome::Imported { digest, .. } = store.import_file(&source).await.unwrap()
+        else {
+            panic!("expected import");
+        };
+        std::fs::remove_file(&source).unwrap();
+        store.save_pins(&BlobPins::default()).unwrap();
+        digest
+    }
+
+    /// A reparse point planted at `blobs` itself must not redirect the
+    /// enumeration: the outside victim stays untouched and nothing is swept.
+    /// GC may either refuse the store (fail closed) or report an empty sweep;
+    /// it must never follow the link.
+    #[tokio::test]
+    async fn gc_does_not_follow_reparse_point_at_blobs_component() {
+        let (guard, store) = store();
+        let aged = aged_unreferenced_blob(&store, &guard).await;
+        let (outside, victim_digest, victim) = planted_outside_blob(&guard);
+        // Real blob directory moves aside; `blobs` becomes a link to outside.
+        let real_blobs = guard.path().join("blobs-real");
+        std::fs::rename(store.root().join("blobs"), &real_blobs).unwrap();
+        if !make_dir_link(&store.root().join("blobs"), &outside) {
+            eprintln!("SKIP: cannot create a directory reparse point here");
+            return;
+        }
+
+        let outcome = store.gc(false).await;
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"do not delete me - outside the cache root",
+            "the outside victim must never be deleted"
+        );
+        match outcome {
+            // Fail closed: the store refuses to enumerate through the link.
+            Err(_) => {}
+            Ok(report) => {
+                assert!(
+                    !report
+                        .swept
+                        .iter()
+                        .any(|(digest, _)| digest == &victim_digest),
+                    "the outside victim must not be swept: {report:?}"
+                );
+                assert!(
+                    !report.swept.iter().any(|(digest, _)| digest == &aged),
+                    "the real blob is behind the link; the sweep must not follow it: {report:?}"
+                );
+            }
+        }
+        assert!(real_blobs.join("sha256").exists(), "real tree untouched");
+    }
+
+    /// A reparse point planted at `blobs/sha256` must not redirect the sweep.
+    #[tokio::test]
+    async fn gc_does_not_follow_reparse_point_at_sha256_component() {
+        let (guard, store) = store();
+        let _aged = aged_unreferenced_blob(&store, &guard).await;
+        let (outside, victim_digest, victim) = planted_outside_blob(&guard);
+        // `sha256` becomes a link to the outside directory.
+        let real_sha = guard.path().join("sha256-real");
+        std::fs::rename(store.root().join(BLOBS_DIR), &real_sha).unwrap();
+        if !make_dir_link(&store.root().join(BLOBS_DIR), &outside) {
+            eprintln!("SKIP: cannot create a directory reparse point here");
+            return;
+        }
+
+        let report = store.gc(false).await.unwrap();
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"do not delete me - outside the cache root",
+            "the outside victim must never be deleted"
+        );
+        assert!(
+            !report
+                .swept
+                .iter()
+                .any(|(digest, _)| digest == &victim_digest),
+            "the outside victim must not be swept: {report:?}"
+        );
+    }
+
+    /// A reparse point planted at a shard directory must not redirect the
+    /// sweep into its target. The shard is planted under the victim digest's
+    /// own shard name, which the exploit needs in order to pass the name check.
+    #[tokio::test]
+    async fn gc_does_not_follow_reparse_point_at_shard() {
+        let (guard, store) = store();
+        let _aged = aged_unreferenced_blob(&store, &guard).await;
+        let (outside, victim_digest, victim) = planted_outside_blob(&guard);
+        let blobs = store.root().join(BLOBS_DIR);
+        let planted = &victim_digest[..2];
+        // Link `blobs/sha256/<xx>` at the outside root, which contains a
+        // `sha256/<xx>/<digest>` victim. There is no real shard of that name
+        // in the store, so nothing needs to be moved aside.
+        if blobs.join(planted).exists() {
+            let moved = guard.path().join(format!("{planted}-real"));
+            std::fs::rename(blobs.join(planted), &moved).unwrap();
+        }
+        if !make_dir_link(&blobs.join(planted), &outside) {
+            eprintln!("SKIP: cannot create a directory reparse point here");
+            return;
+        }
+
+        let outcome = store.gc(false).await;
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"do not delete me - outside the cache root",
+            "the outside victim must never be deleted"
+        );
+        match outcome {
+            Err(_) => {}
+            Ok(report) => assert!(
+                !report
+                    .swept
+                    .iter()
+                    .any(|(digest, _)| digest == &victim_digest),
+                "the outside victim must not be swept: {report:?}"
+            ),
+        }
+    }
+
+    /// A reparse point planted at a blob leaf must never be followed or
+    /// deleted as that digest.
+    #[tokio::test]
+    async fn gc_does_not_follow_reparse_point_at_blob_leaf() {
+        let (guard, store) = store();
+        let aged = aged_unreferenced_blob(&store, &guard).await;
+        let outside = guard.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_target = outside.join("leaf-target.txt");
+        std::fs::write(&outside_target, b"outside bytes").unwrap();
+
+        let blob = store.root().join(BLOBS_DIR).join(&aged[..2]).join(&aged);
+        std::fs::remove_file(&blob).unwrap();
+        if !make_file_link(&blob, &outside_target) {
+            eprintln!("SKIP: cannot create a file reparse point here");
+            return;
+        }
+
+        let report = store.gc(false).await.unwrap();
+        assert_eq!(
+            std::fs::read(&outside_target).unwrap(),
+            b"outside bytes",
+            "the outside target of the leaf link must never be deleted"
+        );
+        assert!(
+            !report.swept.iter().any(|(digest, _)| digest == &aged),
+            "a reparse-point leaf is not a blob this store owns: {report:?}"
+        );
+    }
+
+    /// Static-link safety at `BlobStore::open`: a reparse point at the
+    /// `blobs` component fails closed instead of being adopted.
+    #[tokio::test]
+    async fn open_refuses_reparse_point_at_blobs_component() {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path().join("cache-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = guard.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let real_blobs = guard.path().join("blobs-real");
+        std::fs::create_dir_all(&real_blobs).unwrap();
+        if !make_dir_link(&root.join("blobs"), &outside) {
+            eprintln!("SKIP: cannot create a directory reparse point here");
+            return;
+        }
+        let error = BlobStore::open(&root).unwrap_err();
+        assert!(
+            !outside.join(BLOBS_DIR).exists()
+                && !outside.join("sha256").exists()
+                && !outside.join("partial").exists()
+                && !outside.join("quarantine").exists(),
+            "opening must not create store directories through the link"
+        );
+        let _ = error;
+    }
+
+    /// TOCTOU: the shard directory is swapped for a junction after the sweep
+    /// pinned its parent handle. The deletion must land in the real (renamed)
+    /// shard, never in the junction target.
+    #[tokio::test]
+    async fn gc_delete_is_anchored_when_shard_is_swapped_after_pin() {
+        let (guard, store) = store();
+        let aged = aged_unreferenced_blob(&store, &guard).await;
+        let (outside, victim_digest, victim) = planted_outside_blob(&guard);
+        let blobs_for_hook = store.root().join(BLOBS_DIR);
+        let blobs_for_assert = blobs_for_hook.clone();
+        let planted = aged[..2].to_string();
+        let planted_for_hook = planted.clone();
+        let outside_for_hook = outside.clone();
+
+        let report = store
+            .gc_hooked(
+                false,
+                &GcFaultHook::before_delete(move || {
+                    let moved = blobs_for_hook.join(format!("{planted_for_hook}-real"));
+                    if std::fs::rename(blobs_for_hook.join(&planted_for_hook), &moved).is_err() {
+                        return Ok(());
+                    }
+                    let _ =
+                        make_dir_link(&blobs_for_hook.join(&planted_for_hook), &outside_for_hook);
+                    Ok(())
+                }),
+            )
+            .await
+            .unwrap();
+
+        if !blobs_for_assert.join(&planted).is_symlink() {
+            eprintln!("SKIP: cannot swap the shard for a reparse point here");
+            return;
+        }
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"do not delete me - outside the cache root",
+            "the junction target must never be deleted"
+        );
+        assert!(
+            !report
+                .swept
+                .iter()
+                .any(|(digest, _)| digest == &victim_digest),
+            "the outside victim must not be swept: {report:?}"
+        );
+        // The real blob was deleted through the pinned handle.
+        assert!(
+            !blobs_for_assert
+                .join(format!("{planted}-real"))
+                .join(&aged)
+                .exists(),
+            "the real blob was swept through the pinned handle"
+        );
+        assert!(
+            report.swept.iter().any(|(digest, _)| digest == &aged),
+            "{report:?}"
+        );
+    }
+
+    /// TOCTOU: the blob leaf is replaced by a symlink after the sweep opened
+    /// and verified it. The identity check must refuse to delete the
+    /// substitution and must not touch its outside target.
+    #[tokio::test]
+    async fn gc_refuses_blob_replaced_by_symlink_after_open() {
+        let (guard, store) = store();
+        let aged = aged_unreferenced_blob(&store, &guard).await;
+        let outside = guard.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_target = outside.join("leaf-target.txt");
+        std::fs::write(&outside_target, b"outside bytes").unwrap();
+        let aged_for_hook = aged.clone();
+        let outside_for_hook = outside_target.clone();
+
+        let report = store
+            .gc_hooked(
+                false,
+                &GcFaultHook::before_delete(move || {
+                    let blob = outside_for_hook
+                        .parent()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .join(BLOBS_DIR)
+                        .join(&aged_for_hook[..2])
+                        .join(&aged_for_hook);
+                    let _ = std::fs::remove_file(&blob);
+                    #[cfg(windows)]
+                    {
+                        let _ = std::os::windows::fs::symlink_file(&outside_for_hook, &blob);
+                    }
+                    #[cfg(unix)]
+                    {
+                        let _ = std::os::unix::fs::symlink(&outside_for_hook, &blob);
+                    }
+                    Ok(())
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(&outside_target).unwrap(),
+            b"outside bytes",
+            "the symlink target must never be deleted"
+        );
+        assert!(
+            !report.swept.iter().any(|(digest, _)| digest == &aged),
+            "the substituted leaf must not be reported as swept: {report:?}"
+        );
+        assert!(
+            report
+                .needs_recovery
+                .iter()
+                .any(|entry| entry.contains(&aged)),
+            "the substitution must be surfaced for recovery: {report:?}"
+        );
+    }
+
+    /// TOCTOU: the blob leaf is replaced by a different file with identical
+    /// bytes. The identity check must detect the substitution and keep the
+    /// cache index entry instead of recording a sweep.
+    #[tokio::test]
+    async fn gc_detects_identity_substitution_with_identical_bytes() {
+        let (guard, store) = store();
+        let aged = aged_unreferenced_blob(&store, &guard).await;
+        let replacement = guard.path().join("replacement-blob");
+        std::fs::write(&replacement, b"aged blob").unwrap();
+        let blob_for_hook = store.root().join(BLOBS_DIR).join(&aged[..2]).join(&aged);
+        let blob_for_hook_cloned = blob_for_hook.clone();
+
+        let report = store
+            .gc_hooked(
+                false,
+                &GcFaultHook::before_delete(move || {
+                    let _ = std::fs::remove_file(&blob_for_hook_cloned);
+                    std::fs::copy(&replacement, &blob_for_hook_cloned).unwrap();
+                    Ok(())
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !report.swept.iter().any(|(digest, _)| digest == &aged),
+            "a substituted object must not be reported as swept: {report:?}"
+        );
+        assert!(
+            report
+                .needs_recovery
+                .iter()
+                .any(|entry| entry.contains(&aged)),
+            "the substitution must be surfaced for recovery: {report:?}"
+        );
+        assert!(
+            blob_for_hook.exists(),
+            "the replacement file must survive the refused deletion"
+        );
     }
 }

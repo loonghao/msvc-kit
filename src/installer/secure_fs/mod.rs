@@ -199,6 +199,11 @@ impl SecureFile {
     pub(crate) fn len(&mut self) -> Result<u64> {
         Ok(self.file.metadata()?.len())
     }
+
+    /// Modification time read from this handle (not re-resolved by path).
+    pub(crate) fn modified(&self) -> Result<std::time::SystemTime> {
+        Ok(self.file.metadata()?.modified()?)
+    }
 }
 
 /// A handle-anchored view of the installation root.
