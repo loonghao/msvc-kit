@@ -1246,6 +1246,11 @@ mod tests {
     /// TOCTOU: the blob leaf is replaced by a different file with identical
     /// bytes. The identity check must detect the substitution and keep the
     /// cache index entry instead of recording a sweep.
+    ///
+    /// The replacement is created *before* the hook and moved into place with
+    /// a rename, so its object identity is distinct by construction. (Remove
+    /// followed by copy can let the filesystem reuse the freed inode, which
+    /// would make this test nondeterministic.)
     #[tokio::test]
     async fn gc_detects_identity_substitution_with_identical_bytes() {
         let (guard, store) = store();
@@ -1253,14 +1258,15 @@ mod tests {
         let replacement = guard.path().join("replacement-blob");
         std::fs::write(&replacement, b"aged blob").unwrap();
         let blob_for_hook = store.root().join(BLOBS_DIR).join(&aged[..2]).join(&aged);
-        let blob_for_hook_cloned = blob_for_hook.clone();
+        let replacement_for_hook = replacement.clone();
+        let blob_for_swap = blob_for_hook.clone();
 
         let report = store
             .gc_hooked(
                 false,
                 &GcFaultHook::before_delete(move || {
-                    let _ = std::fs::remove_file(&blob_for_hook_cloned);
-                    std::fs::copy(&replacement, &blob_for_hook_cloned).unwrap();
+                    std::fs::remove_file(&blob_for_swap).unwrap();
+                    std::fs::rename(&replacement_for_hook, &blob_for_swap).unwrap();
                     Ok(())
                 }),
             )
