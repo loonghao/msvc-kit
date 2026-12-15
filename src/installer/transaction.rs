@@ -369,19 +369,29 @@ fn open_existing_root(root: &Path) -> Result<Option<SecureRoot>> {
     }
 }
 
-/// Remove `install_id`'s claims from the document. When `paths` is given, only
-/// those paths are touched; otherwise every entry is filtered.
+/// Remove `install_id`'s claims from the document using the resolution evidence
+/// produced by that installation's OWN current cleanup attempt.
 ///
-/// `paths` is a set of canonical paths whose claim must be dropped (files that
-/// resolved during a clean). A path not in the set keeps its claim. Unresolved
-/// entries are never dropped regardless.
+/// Contract:
+///
+/// - `install_id` identifies the only installation whose claims may be removed.
+/// - `resolved` holds canonical paths resolved during that installation's
+///   current clean (deleted/missing/shared/modified/non-regular). It is passed
+///   by value so resolution state from another installation cannot be reused.
+/// - A path outside `resolved` keeps this installation's claim. A failed or
+///   unresolved path must never appear in `resolved`.
+/// - Shared-file resolution may drop the current installation's claim without
+///   deleting the physical file; the other owners' claims are untouched.
+/// - Unresolved entries are kept regardless, since their owner is unknown.
 pub(crate) fn drop_install_claims_in_place(
     document: &mut OwnershipIndexDocument,
     install_id: &str,
-    paths: Option<&std::collections::HashSet<String>>,
+    resolved: Option<crate::installer::maintenance::ResolvedClaimPaths>,
 ) {
+    let resolved_paths =
+        resolved.map(crate::installer::maintenance::ResolvedClaimPaths::into_inner);
     for entry in &mut document.entries {
-        if let Some(paths) = paths {
+        if let Some(paths) = &resolved_paths {
             if !paths.contains(&entry.path) {
                 continue;
             }

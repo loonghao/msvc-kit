@@ -1496,3 +1496,365 @@ async fn ownership_write_failure_records_uncommitted_drops_on_journal() {
     assert!(!manifest_path.exists());
     let _ = &journal;
 }
+
+// ---------------------------------------------------------------------------
+// P1: per-install cleanup resolution state must never leak across manifests.
+// ---------------------------------------------------------------------------
+
+/// Find an ownership entry by canonical path in the persisted index.
+fn ownership_entry_for(root: &Path, path: &str) -> Option<serde_json::Value> {
+    let doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(transaction::ownership_path(root)).unwrap()).unwrap();
+    doc["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"].as_str() == Some(path.to_lowercase().as_str()))
+        .cloned()
+}
+
+/// Install IDs still recorded as claimants of `path`.
+fn claim_ids(entry: &serde_json::Value) -> Vec<String> {
+    entry["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|claim| claim["install_id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Read the cleanup journal for one install from disk.
+fn cleanup_journal(root: &Path, install_id: &str) -> serde_json::Value {
+    let path = root
+        .join(".msvc-kit")
+        .join("cleanup")
+        .join(format!("cleanup-{install_id}.json"));
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// Two installs claim one path. The first manifest resolves it as shared; the
+/// second (last owner) then fails the physical deletion. The last owner's
+/// claim MUST survive: a stale "resolved" set from the first install is not
+/// evidence that the second install's deletion succeeded.
+#[tokio::test]
+async fn shared_then_last_owner_delete_failure_keeps_last_owner_claim() {
+    let fx = MultiInstallFixture::new();
+    let first_install = fx.install("pkg.a", &[(SHARED, b"shared-bytes")]).await;
+    let second_install = fx.install("pkg.b", &[(SHARED, b"shared-bytes")]).await;
+    let armed = std::sync::atomic::AtomicBool::new(false);
+
+    // Only the last owner ever attempts a deletion (the first sees a shared
+    // claim and keeps the file), so failing the first delete deterministically
+    // targets the last-owner boundary regardless of manifest enumeration order.
+    let report = clean_installation_hooked(
+        &fx.root,
+        &CleanSelection::All,
+        &CleanFaultHook::before_delete(move || {
+            if !armed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                Err(msvc_kit::MsvcKitError::Other(
+                    "injected last-owner deletion failure".to_string(),
+                ))
+            } else {
+                Ok(())
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Exactly one install finished; the other is the failed last owner.
+    let manifests = fx.manifests();
+    assert_eq!(
+        manifests.len(),
+        1,
+        "last owner's manifest must remain: {manifests:?}"
+    );
+    let last_owner = &manifests[0];
+    assert!(
+        last_owner == &first_install || last_owner == &second_install,
+        "unexpected manifest: {last_owner}"
+    );
+    let shared_install = if last_owner == &first_install {
+        &second_install
+    } else {
+        &first_install
+    };
+
+    // The shared file survives; the last owner's deletion failed.
+    assert!(
+        fx.path(SHARED).exists(),
+        "failed deletion must leave the file"
+    );
+    assert_eq!(report.incomplete, vec![last_owner.clone()], "{report:?}");
+    assert!(
+        report.errors.iter().any(|e| e.contains("failed to remove")),
+        "{report:?}"
+    );
+    assert!(
+        report.manifests_removed.contains(shared_install),
+        "{report:?}"
+    );
+    assert!(
+        !report.manifests_removed.contains(last_owner),
+        "no false success: {report:?}"
+    );
+    assert_eq!(
+        report.removed, 0,
+        "the only deletion attempt failed: {report:?}"
+    );
+
+    // The first install's claim was safely resolved as shared; it is gone.
+    // The last owner's claim remains on disk: its deletion failed.
+    let entry = ownership_entry_for(&fx.root, SHARED).expect("shared claim must be recorded");
+    let claims = claim_ids(&entry);
+    assert!(
+        !claims.contains(shared_install),
+        "shared resolution must drop the first install's claim: {claims:?}"
+    );
+    assert!(
+        claims.contains(last_owner),
+        "last-owner deletion failure must retain its claim: {claims:?}"
+    );
+
+    // The journal records the failure and keeps recovery evidence.
+    let journal = cleanup_journal(&fx.root, last_owner);
+    assert!(
+        journal["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap().contains("operational failure")),
+        "journal must record the operational failure: {journal}"
+    );
+    assert!(
+        journal["resolved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["outcome"].as_str() == Some("Failed")),
+        "journal must retain the failed resolution: {journal}"
+    );
+}
+
+/// Reverse the installation order: correctness must not depend on which
+/// manifest the directory enumeration returns first.
+#[tokio::test]
+async fn shared_then_last_owner_delete_failure_is_order_independent() {
+    let fx = MultiInstallFixture::new();
+    // Install B first, then A (opposite of the previous test).
+    let first_install = fx.install("pkg.b", &[(SHARED, b"shared-bytes")]).await;
+    let second_install = fx.install("pkg.a", &[(SHARED, b"shared-bytes")]).await;
+    let armed = std::sync::atomic::AtomicBool::new(false);
+
+    let report = clean_installation_hooked(
+        &fx.root,
+        &CleanSelection::All,
+        &CleanFaultHook::before_delete(move || {
+            if !armed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                Err(msvc_kit::MsvcKitError::Other(
+                    "injected last-owner deletion failure".to_string(),
+                ))
+            } else {
+                Ok(())
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let manifests = fx.manifests();
+    assert_eq!(
+        manifests.len(),
+        1,
+        "last owner's manifest must remain: {manifests:?}"
+    );
+    let last_owner = &manifests[0];
+    assert!(
+        last_owner == &first_install || last_owner == &second_install,
+        "unexpected manifest: {last_owner}"
+    );
+    let shared_install = if last_owner == &first_install {
+        &second_install
+    } else {
+        &first_install
+    };
+
+    assert!(fx.path(SHARED).exists());
+    assert_eq!(report.incomplete, vec![last_owner.clone()], "{report:?}");
+    assert!(!report.manifests_removed.contains(last_owner), "{report:?}");
+    let entry = ownership_entry_for(&fx.root, SHARED).expect("claim must exist");
+    let claims = claim_ids(&entry);
+    assert!(!claims.contains(shared_install), "{claims:?}");
+    assert!(claims.contains(last_owner), "{claims:?}");
+    assert!(cleanup_journal(&fx.root, last_owner)["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e.as_str().unwrap().contains("operational failure")));
+}
+
+/// Successful multi-manifest cleanup retains the shared file while any valid
+/// claim remains and removes it only when the final owner is cleaned.
+#[tokio::test]
+async fn successful_multi_manifest_cleanup_keeps_file_until_last_owner() {
+    let fx = MultiInstallFixture::new();
+    let a = fx
+        .install_with_version("pkg.a", &[(SHARED, b"shared-bytes")], VERSION)
+        .await;
+    let b = fx
+        .install_with_version("pkg.b", &[(SHARED, b"shared-bytes")], "14.45.2")
+        .await;
+
+    let first = clean_installation(
+        &fx.root,
+        &CleanSelection::Component {
+            component: "msvc".to_string(),
+            version: Some(VERSION.to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(first.incomplete.is_empty(), "{first:?}");
+    assert!(
+        fx.path(SHARED).exists(),
+        "file retained while B still claims it"
+    );
+    let claims = claim_ids(&ownership_entry_for(&fx.root, SHARED).unwrap());
+    assert!(!claims.contains(&a), "A's claim dropped: {claims:?}");
+    assert!(claims.contains(&b), "B's claim retained: {claims:?}");
+
+    let second = clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    assert!(second.incomplete.is_empty(), "{second:?}");
+    assert!(
+        !fx.path(SHARED).exists(),
+        "last owner cleaned: file removed"
+    );
+    assert!(fx.manifests().is_empty());
+    assert!(
+        ownership_entry_for(&fx.root, SHARED).is_none(),
+        "no residual claim"
+    );
+}
+
+/// After a last-owner deletion failure, removing the fault and retrying must
+/// clean the remaining install, leave unrelated state untouched and be
+/// idempotent on further runs.
+#[tokio::test]
+async fn retry_after_last_owner_failure_converges_and_is_idempotent() {
+    let fx = MultiInstallFixture::new();
+    let a = fx
+        .install("pkg.a", &[(SHARED, b"shared-bytes"), (A_ONLY, b"a-bytes")])
+        .await;
+    let b = fx.install("pkg.b", &[(SHARED, b"shared-bytes")]).await;
+    let armed = std::sync::atomic::AtomicBool::new(false);
+
+    let report = clean_installation_hooked(
+        &fx.root,
+        &CleanSelection::All,
+        &CleanFaultHook::before_delete(move || {
+            if !armed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                Err(msvc_kit::MsvcKitError::Other(
+                    "injected failure".to_string(),
+                ))
+            } else {
+                Ok(())
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.incomplete.len(), 1, "{report:?}");
+
+    // A's unique file was resolved by A's own clean; it stays gone.
+    assert!(!fx.path(A_ONLY).exists());
+    let retry = clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    assert!(retry.incomplete.is_empty(), "{retry:?}");
+    assert!(!fx.path(SHARED).exists(), "retry removes the shared file");
+    assert!(fx.manifests().is_empty(), "both manifests retired");
+    assert!(
+        ownership_entry_for(&fx.root, SHARED).is_none(),
+        "no residual shared claim: {:?}",
+        fx.ownership()
+    );
+    // No unrelated claim was created for the failed path's owner.
+    for entry in fx.ownership()["entries"].as_array().unwrap() {
+        assert!(!claim_ids(entry).contains(&a), "A's claim must stay gone");
+        assert!(
+            !claim_ids(entry).contains(&b),
+            "B's claim must be dropped after success"
+        );
+    }
+
+    let ownership_after = std::fs::read(transaction::ownership_path(&fx.root)).unwrap();
+    let again = clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    assert!(again.incomplete.is_empty(), "{again:?}");
+    assert_eq!(again.removed, 0, "idempotent: {again:?}");
+    assert_eq!(
+        std::fs::read(transaction::ownership_path(&fx.root)).unwrap(),
+        ownership_after,
+        "repeated clean must not change ownership"
+    );
+}
+
+/// One manifest with two unique files: one deletion succeeds, the other fails
+/// at the same boundary. Only the resolved path loses this install's claim;
+/// the failed path keeps its claim and journal evidence.
+#[tokio::test]
+async fn mixed_resolution_drops_only_the_successful_claim() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+    let install_id = lock_v2::load_installed_manifest(&fixture.root, None)
+        .unwrap()
+        .install_id;
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+
+    let report = clean_installation_hooked(
+        &fixture.root,
+        &CleanSelection::All,
+        &CleanFaultHook::before_delete(move || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                Err(msvc_kit::MsvcKitError::Other(
+                    "injected second deletion failure".to_string(),
+                ))
+            } else {
+                Ok(())
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.incomplete, vec![install_id.clone()], "{report:?}");
+    assert!(!fixture.path(FILE_A).exists(), "first deletion succeeded");
+    assert!(fixture.path(FILE_B).exists(), "second deletion failed");
+    assert!(
+        ownership_entry_for(&fixture.root, FILE_A)
+            .map(|entry| claim_ids(&entry))
+            .map(|claims| !claims.contains(&install_id))
+            .unwrap_or(true),
+        "resolved path's claim must be dropped"
+    );
+    let failed_entry = ownership_entry_for(&fixture.root, FILE_B).expect("failed claim must exist");
+    assert!(
+        claim_ids(&failed_entry).contains(&install_id),
+        "failed path's claim must remain"
+    );
+    let journal = cleanup_journal(&fixture.root, &install_id);
+    assert!(
+        journal["resolved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |entry| entry["path"].as_str() == Some(FILE_B.to_lowercase().as_str())
+                    && entry["outcome"].as_str() == Some("Failed")
+            ),
+        "journal must record the failed path: {journal}"
+    );
+}

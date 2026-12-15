@@ -274,9 +274,6 @@ pub async fn clean_installation_hooked(
     }
 
     let mut empty_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    // Ownership entries whose claims are removed by the end of a successful
-    // manifest clean. Persisted once per manifest after all files resolve.
-    let mut dropped_claims: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Whether the in-memory ownership index changed (migration or drops).
     let mut ownership_dirty = false;
 
@@ -285,11 +282,16 @@ pub async fn clean_installation_hooked(
             continue;
         }
         let install_id = manifest.install_id.clone();
+        // Strictly per-install resolution state. A path resolved by an earlier
+        // manifest is NOT evidence that this install's file operation
+        // succeeded: carrying it forward could drop this install's claim after
+        // a last-owner deletion failure. Fresh set per iteration, never shared.
+        let resolved_paths = ResolvedClaimPaths::default();
         let resolved = clean_one_manifest(
             &secure,
             &manifest,
             &mut ownership,
-            &mut dropped_claims,
+            resolved_paths,
             &mut empty_dirs,
             &mut report,
             faults,
@@ -396,6 +398,32 @@ pub async fn clean_installation_hooked(
     Ok(report)
 }
 
+/// Claim-resolution evidence produced by ONE `clean_one_manifest()` call.
+///
+/// A canonical path belongs here only when that installation's current attempt
+/// resolved it safely (deleted, missing, shared, modified or non-regular).
+/// The value is moved into [`transaction::drop_install_claims_in_place`] so a
+/// resolution set from a different installation can never satisfy the
+/// partial-clean mutation contract by accident.
+#[derive(Debug, Default)]
+pub(crate) struct ResolvedClaimPaths(std::collections::HashSet<String>);
+
+impl ResolvedClaimPaths {
+    fn insert(&mut self, key: String) {
+        self.0.insert(key);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Expose the resolved canonical paths to the ownership-mutation boundary.
+    /// The value is consumed by the caller, so evidence cannot be reused.
+    pub(crate) fn into_inner(self) -> std::collections::HashSet<String> {
+        self.0
+    }
+}
+
 /// Clean one installed manifest: resolve every recorded file, then (only when
 /// every file resolved without an operational failure) retire the manifest and
 /// drop this install's ownership claims.
@@ -409,7 +437,7 @@ fn clean_one_manifest(
     secure: &SecureRoot,
     manifest: &InstalledManifest,
     ownership: &mut OwnershipIndexDocument,
-    dropped_claims: &mut std::collections::HashSet<String>,
+    mut resolved_paths: ResolvedClaimPaths,
     empty_dirs: &mut BTreeSet<PathBuf>,
     report: &mut CleanReport,
     faults: &CleanFaultHook,
@@ -455,7 +483,7 @@ fn clean_one_manifest(
             )?;
             // A shared file is a normal outcome: this install's claim is
             // dropped, the other install's claim and the file remain.
-            dropped_claims.insert(key.clone());
+            resolved_paths.insert(key.clone());
             continue;
         }
 
@@ -463,7 +491,7 @@ fn clean_one_manifest(
             None => {
                 report.already_missing += 1;
                 journal.record(&key, CleanupResolution::Missing, None)?;
-                dropped_claims.insert(key.clone());
+                resolved_paths.insert(key.clone());
                 continue;
             }
             // A directory or reparse point is not ours to delete; keep it.
@@ -472,7 +500,7 @@ fn clean_one_manifest(
                 journal.record(&key, CleanupResolution::NotRegular, None)?;
                 // A non-regular entry is intentionally preserved; the install
                 // no longer owns it, so the claim is dropped.
-                dropped_claims.insert(key.clone());
+                resolved_paths.insert(key.clone());
                 continue;
             }
             Some(EntryKind::File) => {}
@@ -486,19 +514,19 @@ fn clean_one_manifest(
                     }
                 }
                 journal.record(&key, CleanupResolution::Removed, None)?;
-                dropped_claims.insert(key.clone());
+                resolved_paths.insert(key.clone());
             }
             Ok(VerifiedRemoval::Missing) => {
                 report.already_missing += 1;
                 journal.record(&key, CleanupResolution::Missing, None)?;
-                dropped_claims.insert(key.clone());
+                resolved_paths.insert(key.clone());
             }
             Ok(VerifiedRemoval::Modified) | Ok(VerifiedRemoval::NotRegular) => {
                 report.kept_modified.push(file.path.clone());
                 journal.record(&key, CleanupResolution::Modified, None)?;
                 // Modified bytes are intentionally preserved; the install no
                 // longer owns the current bytes, so the claim is dropped.
-                dropped_claims.insert(key.clone());
+                resolved_paths.insert(key.clone());
             }
             Ok(VerifiedRemoval::Substituted) => {
                 // An active substitution is not a normal "modified file":
@@ -534,11 +562,12 @@ fn clean_one_manifest(
         // safely (deleted/missing/shared/modified files no longer need this
         // install's claim); the unresolved/failed files keep their claims and
         // the protection of this manifest.
-        transaction::drop_install_claims_in_place(ownership, &install_id, Some(dropped_claims));
+        let claims_dropped = !resolved_paths.is_empty();
+        transaction::drop_install_claims_in_place(ownership, &install_id, Some(resolved_paths));
         report.incomplete.push(install_id.clone());
         journal.record_failure(secure, had_operational_failure, had_unresolved)?;
         return Ok(ResolvedClean {
-            claims_dropped: !dropped_claims.is_empty(),
+            claims_dropped,
             ready_to_retire: false,
             had_failure: true,
         });
