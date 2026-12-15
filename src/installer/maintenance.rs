@@ -274,8 +274,6 @@ pub async fn clean_installation_hooked(
     }
 
     let mut empty_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    // Whether the in-memory ownership index changed (migration or drops).
-    let mut ownership_dirty = false;
 
     for (manifest_relative, manifest) in manifests {
         if !selection_included(&manifest, selection) {
@@ -322,10 +320,8 @@ pub async fn clean_installation_hooked(
                             &error.to_string(),
                         );
                         report.incomplete.push(install_id);
-                        ownership_dirty = false;
                         continue;
                     }
-                    ownership_dirty = false;
                 }
                 // The manifest may be retired only after the ownership index
                 // is persisted, so an index write failure prevents a false
@@ -368,11 +364,6 @@ pub async fn clean_installation_hooked(
                     .errors
                     .push(format!("cleanup of install {install_id} aborted: {error}"));
                 report.incomplete.push(install_id);
-                // A migration may have mutated the in-memory index before the
-                // error; persist so the migration is not lost, then stop.
-                if ownership_dirty {
-                    let _ = transaction::persist_ownership_secure(&secure, &ownership);
-                }
                 continue;
             }
         }
