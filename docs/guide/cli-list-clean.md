@@ -80,16 +80,49 @@ msvc-kit clean --all --cache
 
 ### What Gets Deleted
 
+Clean is manifest-driven (the portable equivalent of the MSI File table). Each
+selection has a JSON manifest under `.msvc-kit/installed-manifests/` listing
+its files, their SHA256 digests, the selection, and the source payloads.
+
 | Option | Deletes |
 |--------|---------|
-| `--msvc-version X` | `VC/Tools/MSVC/X/` directory |
-| `--sdk-version X` | SDK files for version X |
-| `--all` | All MSVC and SDK installations |
-| `--cache` | `downloads/` directory |
+| `--msvc-version X` | Recorded files whose bytes still match the MSVC X manifest |
+| `--sdk-version X` | Recorded files whose bytes still match the SDK X manifest |
+| `--all` | Recorded files from every installed manifest |
+| `--cache` | `downloads/` directory (explicit, separate cache deletion) |
+
+Modified or unrecorded files are never deleted; they are counted and printed
+as `kept modified`. Empty directories are removed only after their recorded
+files are gone. Legacy installations without an installed manifest are not
+deleted by component clean; use `--cache` to drop only the download cache.
+
+### Verify and Repair
+
+```bash
+msvc-kit verify                 # text output; non-zero on any difference
+msvc-kit verify --format json   # structured output for automation
+msvc-kit repair                 # replay cached payloads through a transaction
+```
+
+`verify` checks the selected manifest and reports `missing`, `modified`, and
+`extra` files. Extra-file scan is scoped to directories that contain manifest
+entries; sibling version/component trees belong to other selections and are
+out of scope. `repair` re-extracts recorded payloads from the local
+`downloads/` cache, skipping files that are already correct and backing up
+files it replaces. It fails closed if a recorded payload is missing or no
+longer matches its digest.
+
+### Planning, Applying, and the Blob Cache
+
+The transactional install surface is documented in
+[Plan, Apply & Cache](./cli-plan-apply-cache.md): `plan` produces a reusable
+install document, `apply` verifies and executes it, `cache import|verify|gc`
+manages the SHA-256 blob store, and interrupted installs recover automatically
+on the next install invocation.
 
 ### Dry Run
 
-There is no dry-run flag - check files manually:
+There is no dry-run flag for clean; use `verify` to inspect drift first:
 
 ```powershell
 ls "$env:LOCALAPPDATA\loonghao\msvc-kit\data"

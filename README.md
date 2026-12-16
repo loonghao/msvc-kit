@@ -42,8 +42,11 @@ msvc-kit setup --script --shell powershell | Invoke-Expression
 - **Multi-format extraction** (VSIX, MSI, CAB)
 - **Visual Studio channel selection** - auto-selects the newest published channel (VS 2026 / VS 2022), pinnable via `--vs-channel`
 - **Hash verification** with SHA256
+- **Install plans and dry runs** - `msvc-kit plan` emits a stable, machine-readable plan document (`--format json`); `msvc-kit apply --check-only` can revalidate it without installing
+- **Transactional install and recovery** - staged extraction, write-ahead journal, rollback, and automatic recovery on the next install after an interrupted run
+- **Content-addressed cache and maintenance** - `msvc-kit cache import|verify|gc`, manifest-driven `clean`, and `verify`/`repair` for installed trees
+- **Build profiles and pruning** - dependency-resolved build profiles plus staging-only pruning (`full`, `portable`, `minimal`, `custom`)
 - **Self-update** via [axoupdater](https://github.com/axodotdev/axoupdater), compatible with cargo-dist releases
-
 
 ### Installation
 
@@ -94,7 +97,6 @@ vx just ci
 
 ### Quick Start (CLI)
 
-
 #### Download
 
 ```bash
@@ -137,6 +139,40 @@ explicit `--host-arch`; `msvc-kit download` derives it from the running machine.
 `modules`, `redist` and `custom:<pattern>`.
 
 > **Note:** MSVC version can be specified as short format (e.g., `14.44`) which auto-resolves to the latest build, or full format (e.g., `14.44.34823`) for a specific build.
+
+#### Plan and Apply
+
+`plan` resolves versions and packages without downloading payloads or writing to
+the target tree. It prints a human-readable summary with `plan_id` by default; `--format json`
+prints the canonical plan document, and `--output FILE` writes the plan JSON
+to a file. `--no-cache` fetches manifests into a fresh temporary directory and
+never reads or writes the persistent manifest cache.
+
+```bash
+msvc-kit plan --msvc-version 14.44 --sdk-version 10.0.26100.0 --arch x64
+msvc-kit plan --format json --output install-plan.json
+msvc-kit plan --profile cpp-spectre --no-cache
+
+# Revalidate a saved plan; no install, no payload download
+msvc-kit apply install-plan.json --check-only
+
+# Execute the pinned plan (no re-resolution of "latest")
+msvc-kit apply install-plan.json
+```
+
+`apply` verifies the plan schema and content identity, refuses plans with
+blocking conflicts, and checks that the manifest digest, reused cached payload
+hashes, and free space still match. A mismatch is reported as a stale plan;
+rerun `plan` to resolve against the current source state. `apply --prune-profile`
+selects a staging-only pruning profile (`full` by default).
+
+`--profile` accepts `c-native`, `cpp-native`, `cpp-desktop`, `cpp-mfc`,
+`cpp-spectre` and `cross-arm64`. `cross-arm64` pins the target architecture to
+`arm64`; `cpp-spectre` adds the Spectre component. `--include-component` and
+`--exclude-pattern` remain valid overrides on `plan` and `download`.
+
+See [Plan, Apply & Cache](docs/guide/cli-plan-apply-cache.md) for the full
+command reference, cache commands, pruning profiles, and library APIs.
 
 #### Windows SDK extraction notes
 
@@ -231,7 +267,6 @@ source setup.sh    # Bash/WSL
 cl /nologo test.c
 ```
 
-
 #### List Versions
 
 ```bash
@@ -247,6 +282,39 @@ msvc-kit clean --sdk-version 10.0.26100.0  # Remove specific SDK version
 msvc-kit clean --all                  # Remove all installed versions
 msvc-kit clean --all --cache          # Also clear download cache
 ```
+
+`clean` is manifest-driven: it removes only recorded files whose bytes still
+match their install-time SHA256. Modified or unrecorded files are kept and
+reported. `--cache` is an explicit, separate deletion of the download cache.
+
+#### Verify and Repair
+
+```bash
+msvc-kit verify                       # Check installed tree against its manifest
+msvc-kit verify --format json         # Machine-readable differences
+msvc-kit repair                       # Replay cached payloads for damaged/missing files
+```
+
+`verify` reports `missing`, `modified` and `extra` files within the selected
+installation's own directory tree and exits non-zero when differences exist.
+`repair` requires the recorded source payloads in the local `downloads/` cache;
+it refuses to run when a payload is absent or does not match its recorded
+digest.
+
+#### Content-Addressed Cache
+
+```bash
+msvc-kit cache import path/to/payload.vsix   # SHA-256 keyed blob import (re-runnable)
+msvc-kit cache verify                        # Re-hash every blob; quarantine mismatches
+msvc-kit cache verify <digest>               # Verify one digest
+msvc-kit cache gc                            # Dry run: report unreferenced blobs only
+msvc-kit cache gc --apply                    # Actually delete unreferenced blobs
+```
+
+`cache gc` is dry-run by default; deletion requires `--apply`. The blob store
+lives next to the configured manifest cache. GC refuses to sweep when the pins
+file is unreadable, retains young blobs, and never follows symlinks or junctions
+out of the store.
 
 #### Configuration
 

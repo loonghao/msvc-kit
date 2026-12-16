@@ -1,22 +1,34 @@
 //! File extraction utilities for VSIX, MSI, and CAB files
 
+use std::collections::HashMap;
 use std::env;
 use std::fs::File;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use sha2::Digest;
 
+use super::path_safety::{
+    oversized_archive_error, oversized_entry_error, unsafe_entry_error, PathOccupancy,
+    SafeRelativePath, MAX_ARCHIVE_OUTPUT_BYTES, MAX_ENTRY_BYTES,
+};
+use super::secure_fs::SecureRoot;
 use crate::constants::{extraction as ext_const, progress as progress_const};
 use crate::error::{MsvcKitError, Result};
 
+#[cfg(windows)]
 /// Maximum retries for MSI extraction when encountering error 1618
 const MSI_MAX_RETRIES: u32 = 5;
 /// Delay between retries in milliseconds
+#[cfg(windows)]
 const MSI_RETRY_DELAY_MS: u64 = 2000;
 
-fn explain_windows_installer_code(code: Option<i32>) -> &'static str {
+#[cfg(windows)]
+pub(crate) fn explain_windows_installer_code(code: Option<i32>) -> &'static str {
     match code {
         Some(1603) => {
             "Windows Installer error 1603 is a generic fatal install/extract failure. For Windows SDK administrative extraction this is often caused by optional SDK MSI payloads, path length limits, or a locked target directory."
@@ -34,6 +46,7 @@ fn explain_windows_installer_code(code: Option<i32>) -> &'static str {
     }
 }
 
+#[cfg(windows)]
 fn prefer_shorter_path(original: &Path, candidate: Option<PathBuf>) -> PathBuf {
     candidate
         .filter(|path| path.as_os_str().len() < original.as_os_str().len())
@@ -74,7 +87,7 @@ fn windows_short_path(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn msiexec_path_arg(path: &Path) -> String {
+pub(crate) fn msiexec_path_arg(path: &Path) -> String {
     let selected = prefer_shorter_path(path, windows_short_path(path));
     if selected != path {
         tracing::debug!(
@@ -92,22 +105,48 @@ fn msiexec_path_arg(path: &Path) -> String {
     selected.to_string_lossy().replace('/', "\\")
 }
 
+/// Build the exact `msiexec` argument vector for administrative extraction.
+///
+/// One `TARGETDIR=` prefix and a verbose log are mandatory: a double prefix
+/// fails with Error 1606 and a missing log hides MAX_PATH failures.
+#[cfg(windows)]
+fn msiexec_args(msi_path: &Path, target_dir: &Path, log_path: &Path) -> Vec<String> {
+    vec![
+        "/a".to_string(),
+        msiexec_path_arg(msi_path),
+        "/qn".to_string(),
+        format!("TARGETDIR={}", msiexec_path_arg(target_dir)),
+        "/L*V".to_string(),
+        msiexec_path_arg(log_path),
+    ]
+}
+
 #[cfg(windows)]
 fn format_msiexec_failure(
     status: std::process::ExitStatus,
     file_name: &str,
     msi_path: &Path,
     target_dir: &Path,
+    log_path: &Path,
 ) -> String {
     let code = status.code();
     let mut message = format!(
-        "msiexec failed with status: {} for {}\n{}\nSource MSI: {}\nTarget directory: {}",
+        "msiexec failed with status: {} for {}\n{}\nSource MSI: {}\nTarget directory: {}\nVerbose log: {}",
         status,
         file_name,
         explain_windows_installer_code(code),
         msi_path.display(),
-        target_dir.display()
+        target_dir.display(),
+        log_path.display()
     );
+
+    // Exit codes are generic (1603 in particular); the verbose log names the
+    // concrete failure, e.g. `Error 1304 ... Error writing to file: <path>`
+    // when the target path exceeds MAX_PATH. Surface it instead of making the
+    // user dig the log out of the download directory.
+    if let Some(line) = super::msi::first_installer_failure_line(log_path) {
+        message.push_str(&format!("\nInner error: {line}"));
+    }
 
     match code {
         Some(1603) => message.push_str(
@@ -162,9 +201,16 @@ pub(crate) async fn extract_vsix_with_progress(
     let vsix_path = vsix_path.to_path_buf();
     let target_dir = target_dir.to_path_buf();
 
-    tokio::task::spawn_blocking(move || extract_vsix_sync(&vsix_path, &target_dir, show_progress))
-        .await
-        .map_err(|e| MsvcKitError::Other(format!("Task join error: {}", e)))??;
+    tokio::task::spawn_blocking(move || {
+        // The caller names the extraction root. Create it if needed, then
+        // anchor every write below it to a directory handle: a junction
+        // planted inside the tree cannot redirect extracted files.
+        std::fs::create_dir_all(&target_dir)?;
+        let anchor = SecureRoot::open(&target_dir)?;
+        extract_vsix_sync_into(&anchor, &vsix_path, show_progress)
+    })
+    .await
+    .map_err(|e| MsvcKitError::Other(format!("Task join error: {}", e)))??;
 
     Ok(())
 }
@@ -174,21 +220,108 @@ pub async fn extract_vsix(vsix_path: &Path, target_dir: &Path) -> Result<()> {
     extract_vsix_with_progress(vsix_path, target_dir, inner_progress_enabled()).await
 }
 
-fn extract_vsix_sync(vsix_path: &Path, target_dir: &Path, show_progress: bool) -> Result<()> {
-    // Pre-compute total bytes for progress bar (skip metadata files)
-    let total_bytes = {
-        let file = File::open(vsix_path)?;
-        let mut archive = zip::ZipArchive::new(file)?;
+/// A validated VSIX/ZIP entry ready to be written.
+struct PlannedVsixEntry {
+    index: usize,
+    safe: SafeRelativePath,
+}
+
+/// Extract a VSIX file into an already-opened secure staging anchor.
+pub(crate) fn extract_vsix_sync_into(
+    anchor: &SecureRoot,
+    vsix_path: &Path,
+    show_progress: bool,
+) -> Result<()> {
+    // Pass 1: resolve and validate every entry name, symlink mode and size
+    // limit, detect file/directory conflicts, and hash each entry's content
+    // before anything is written. A rejected archive therefore leaves the
+    // target tree untouched, and duplicate collision keys are resolved
+    // upfront: equal bytes deduplicate, differing bytes are a hard conflict.
+    // (Byte-identical duplicate names are already refused by the zip reader.)
+    // Keep one archive handle for both passes: pass 2 reads by the same
+    // indices that were validated here, so a changed file cannot swap in a
+    // different entry between validation and write.
+    let file = File::open(vsix_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    let (total_bytes, planned_dirs, planned_files) = {
         let mut total = 0u64;
-        for i in 0..archive.len() {
-            let file = archive.by_index(i)?;
-            let name = file.name()?;
-            if name.starts_with('[') || name == "extension.vsixmanifest" || file.is_dir() {
+        let mut occupancy = PathOccupancy::default();
+        let mut seen: HashMap<String, (String, String)> = HashMap::new();
+        let mut planned_dirs = Vec::new();
+        let mut planned_files = Vec::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index)?;
+            let name = entry.name()?.to_string();
+
+            // Skip metadata files
+            if name.starts_with('[') || name == "extension.vsixmanifest" {
                 continue;
             }
-            total = total.saturating_add(file.size());
+
+            // Remove "Contents/" prefix if present
+            let stripped = name.strip_prefix("Contents/").unwrap_or(&name);
+            let is_dir = entry.is_dir() || stripped.ends_with('/') || stripped.ends_with('\\');
+            let relative = super::path_safety::strip_one_trailing_separator(stripped);
+            let safe = SafeRelativePath::resolve(relative)
+                .map_err(|error| unsafe_entry_error(&name, &error))?;
+
+            if entry.is_symlink() {
+                return Err(MsvcKitError::Other(format!(
+                    "Refusing archive entry {name:?}: symlink entries are not extracted"
+                )));
+            }
+
+            if is_dir {
+                occupancy.register_dir(&safe).map_err(|conflict| {
+                    MsvcKitError::Other(format!(
+                        "Refusing archive entry {name:?}: file/directory path conflict with {conflict:?}"
+                    ))
+                })?;
+                planned_dirs.push(safe);
+                continue;
+            }
+
+            let size = entry.size();
+            if size > MAX_ENTRY_BYTES {
+                return Err(oversized_entry_error(&name, size));
+            }
+
+            occupancy.register_file(&safe).map_err(|conflict| {
+                MsvcKitError::Other(format!(
+                    "Refusing archive entry {name:?}: file/directory path conflict with {conflict:?}"
+                ))
+            })?;
+
+            // Hash the full entry content before any file is written.
+            let mut hasher = sha2::Sha256::new();
+            let mut buffer = [0u8; ext_const::EXTRACT_BUFFER_SIZE];
+            loop {
+                let n = entry.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..n]);
+            }
+            let hash = hex::encode(hasher.finalize());
+
+            let key = safe.collision_key();
+            if let Some((first_path, existing_hash)) = seen.get(&key) {
+                if existing_hash == &hash {
+                    continue;
+                }
+                return Err(MsvcKitError::Other(format!(
+                    "Archive entry collision: {first_path:?} and {name:?} resolve to the same path with different content"
+                )));
+            }
+            seen.insert(key, (safe.display(), hash));
+
+            total = total.saturating_add(size);
+            if total > MAX_ARCHIVE_OUTPUT_BYTES {
+                return Err(oversized_archive_error(total));
+            }
+            planned_files.push(PlannedVsixEntry { index, safe });
         }
-        total
+        (total, planned_dirs, planned_files)
     };
 
     let pb = if show_progress {
@@ -206,39 +339,30 @@ fn extract_vsix_sync(vsix_path: &Path, target_dir: &Path, show_progress: bool) -
         None
     };
 
-    let file = File::open(vsix_path)?;
-    let mut archive = zip::ZipArchive::new(file)?;
+    // Pass 2: write using the same archive handle and validated indices.
+    // Only entries that survived pass-1 deduplication remain, so every write
+    // is a first occurrence and nothing is overwritten. Directories and files
+    // are created relative to the pinned staging handle, so a reparse point
+    // substituted under the staging root cannot redirect them.
+    for safe in &planned_dirs {
+        anchor.ensure_dir(&safe.to_path_buf())?;
+    }
 
-    for i in 0..archive.len() {
-        let mut file = archive.by_index(i)?;
-        let name = file.name()?.to_string();
-
-        // Skip metadata files
-        if name.starts_with('[') || name == "extension.vsixmanifest" {
-            continue;
-        }
-
-        // Remove "Contents/" prefix if present
-        let relative_path = name.strip_prefix("Contents/").unwrap_or(&name);
-        let out_path = target_dir.join(relative_path);
+    for planned in planned_files {
+        let mut entry = archive.by_index(planned.index)?;
 
         if let Some(pb) = pb.as_ref() {
-            pb.set_message(relative_path.to_string());
+            pb.set_message(planned.safe.display());
         }
 
-        if file.is_dir() {
-            std::fs::create_dir_all(&out_path)?;
-            continue;
-        }
-
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let mut out_file = File::create(&out_path)?;
+        // Several packages may contribute the same archive path (for example
+        // `_rels/.rels`) to one staging root, so extraction replaces an
+        // existing regular file. A reparse point is still refused, never
+        // followed or truncated through.
+        let mut out_file = anchor.create_file_replacing(&planned.safe.to_path_buf())?;
         let mut buffer = [0u8; ext_const::EXTRACT_BUFFER_SIZE];
         loop {
-            let n = file.read(&mut buffer)?;
+            let n = entry.read(&mut buffer)?;
             if n == 0 {
                 break;
             }
@@ -247,6 +371,7 @@ fn extract_vsix_sync(vsix_path: &Path, target_dir: &Path, show_progress: bool) -
                 pb.inc(n as u64);
             }
         }
+        out_file.sync_all()?;
     }
 
     if let Some(pb) = pb {
@@ -263,6 +388,24 @@ pub(crate) async fn extract_msi_with_progress(
     target_dir: &Path,
     show_progress: bool,
 ) -> Result<()> {
+    extract_msi_with_progress_and_digest(msi_path, target_dir, show_progress, None).await
+}
+
+/// [`extract_msi_with_progress`] plus the official digest the transaction
+/// verified before calling. The digest is forwarded to the test-only
+/// extraction hook (`msi::set_msi_extraction_hook`); the production backends
+/// do not need it because `stage_package` verified the payload bytes
+/// immediately before this call.
+pub(crate) async fn extract_msi_with_progress_and_digest(
+    msi_path: &Path,
+    target_dir: &Path,
+    show_progress: bool,
+    expected_sha256: Option<&str>,
+) -> Result<()> {
+    if let Some(hook) = super::msi::msi_extraction_hook() {
+        return hook(msi_path, target_dir, expected_sha256);
+    }
+
     let msi_path = msi_path.to_path_buf();
     let target_dir = target_dir.to_path_buf();
 
@@ -309,16 +452,14 @@ fn extract_msi_sync(msi_path: &Path, target_dir: &Path, show_progress: bool) -> 
     {
         use std::process::Command;
 
-        let msi_path_str = msiexec_path_arg(msi_path);
-        let target_dir_str = format!("TARGETDIR={}", msiexec_path_arg(target_dir));
+        let log_path = msi_path.with_file_name(format!("msvc-kit-{file_name}.log"));
+        let args = msiexec_args(msi_path, target_dir, &log_path);
 
         // Retry loop for handling error 1618 (another installation in progress)
         // This can happen if system Windows Installer is busy with other operations
         let mut last_error = None;
         for attempt in 1..=MSI_MAX_RETRIES {
-            let status = Command::new("msiexec")
-                .args(["/a", &msi_path_str, "/qn", &target_dir_str])
-                .status()?;
+            let status = Command::new("msiexec").args(&args).status()?;
 
             if status.success() {
                 if let Some(pb) = pb {
@@ -357,7 +498,7 @@ fn extract_msi_sync(msi_path: &Path, target_dir: &Path, show_progress: bool) -> 
                 pb.abandon_with_message(format!("msiexec failed: {}", file_name));
             }
             return Err(MsvcKitError::Other(format_msiexec_failure(
-                status, &file_name, msi_path, target_dir,
+                status, &file_name, msi_path, target_dir, &log_path,
             )));
         }
     }
@@ -384,25 +525,25 @@ fn extract_msi_sync(msi_path: &Path, target_dir: &Path, show_progress: bool) -> 
                 if let Some(pb) = pb {
                     pb.finish_with_message(format!("MSI extracted: {}", file_name));
                 }
-                return Ok(());
+                Ok(())
             }
             Ok(s) => {
                 if let Some(pb) = pb.as_ref() {
                     pb.abandon_with_message("msiextract failed");
                 }
-                return Err(MsvcKitError::Other(format!(
+                Err(MsvcKitError::Other(format!(
                     "msiextract failed with status: {}",
                     s
-                )));
+                )))
             }
             Err(e) => {
                 if let Some(pb) = pb.as_ref() {
                     pb.abandon_with_message("msiextract failed");
                 }
-                return Err(MsvcKitError::Other(format!(
+                Err(MsvcKitError::Other(format!(
                     "Failed to run msiextract (is msitools installed?): {}",
                     e
-                )));
+                )))
             }
         }
     }
@@ -425,9 +566,13 @@ pub(crate) async fn extract_cab_with_progress(
     let cab_path = cab_path.to_path_buf();
     let target_dir = target_dir.to_path_buf();
 
-    tokio::task::spawn_blocking(move || extract_cab_sync(&cab_path, &target_dir, show_progress))
-        .await
-        .map_err(|e| MsvcKitError::Other(format!("Task join error: {}", e)))??;
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&target_dir)?;
+        let anchor = SecureRoot::open(&target_dir)?;
+        extract_cab_sync_into(&anchor, &cab_path, show_progress)
+    })
+    .await
+    .map_err(|e| MsvcKitError::Other(format!("Task join error: {}", e)))??;
 
     Ok(())
 }
@@ -436,19 +581,56 @@ pub async fn extract_cab(cab_path: &Path, target_dir: &Path) -> Result<()> {
     extract_cab_with_progress(cab_path, target_dir, inner_progress_enabled()).await
 }
 
-fn extract_cab_sync(cab_path: &Path, target_dir: &Path, show_progress: bool) -> Result<()> {
-    let file = File::open(cab_path)?;
-    let cabinet = cab::Cabinet::new(file)
-        .map_err(|e| MsvcKitError::Cab(format!("Failed to open CAB: {}", e)))?;
+/// Extract a CAB file into an already-opened secure staging anchor.
+pub(crate) fn extract_cab_sync_into(
+    anchor: &SecureRoot,
+    cab_path: &Path,
+    show_progress: bool,
+) -> Result<()> {
+    // Pass 1: resolve and validate every entry name and size limit before
+    // anything is written, so a rejected archive leaves the target untouched.
+    // The cab crate looks files up by name, so duplicate entry names cannot be
+    // extracted unambiguously and are rejected outright.
+    let planned: Vec<(String, SafeRelativePath)> = {
+        let file = File::open(cab_path)?;
+        let cabinet = cab::Cabinet::new(file)
+            .map_err(|e| MsvcKitError::Cab(format!("Failed to open CAB: {}", e)))?;
+        let mut occupancy = PathOccupancy::default();
+        let mut planned = Vec::new();
+        let mut total_bytes = 0u64;
+        for entry in cabinet
+            .folder_entries()
+            .flat_map(|folder| folder.file_entries())
+        {
+            let name = entry.name().to_string();
+            let safe = SafeRelativePath::resolve(&name)
+                .map_err(|error| unsafe_entry_error(&name, &error))?;
+            // The cab crate resolves entries by name, so duplicates cannot be
+            // read unambiguously and must not be extracted.
+            if occupancy.contains_file(&safe.collision_key()) {
+                return Err(MsvcKitError::Other(format!(
+                    "Refusing CAB entry {name:?}: duplicate entry name in cabinet"
+                )));
+            }
+            occupancy.register_file(&safe).map_err(|conflict| {
+                MsvcKitError::Other(format!(
+                    "Refusing CAB entry {name:?}: file/directory path conflict with {conflict:?}"
+                ))
+            })?;
+            let size = entry.uncompressed_size() as u64;
+            if size > MAX_ENTRY_BYTES {
+                return Err(oversized_entry_error(&name, size));
+            }
+            total_bytes = total_bytes.saturating_add(size);
+            if total_bytes > MAX_ARCHIVE_OUTPUT_BYTES {
+                return Err(oversized_archive_error(total_bytes));
+            }
+            planned.push((name, safe));
+        }
+        planned
+    };
 
-    // Collect file names first by iterating through folders
-    let file_names: Vec<String> = cabinet
-        .folder_entries()
-        .flat_map(|folder| folder.file_entries())
-        .map(|entry| entry.name().to_string())
-        .collect();
-
-    let total_files = file_names.len() as u64;
+    let total_files = planned.len() as u64;
     let pb = if show_progress {
         let pb = ProgressBar::new(total_files.max(1));
         pb.set_draw_target(ProgressDrawTarget::stderr_with_hz(4));
@@ -464,20 +646,10 @@ fn extract_cab_sync(cab_path: &Path, target_dir: &Path, show_progress: bool) -> 
         None
     };
 
-    // Re-open cabinet for extraction (cab crate requires this pattern)
-    // Note: The cab crate's API requires re-opening for each file read.
-    // This is a limitation of the crate, not an efficiency issue we can fix here.
-    // A future optimization would be to use a different CAB library or implement
-    // streaming extraction.
-    for (idx, name) in file_names.iter().enumerate() {
-        let out_path = target_dir.join(name);
-
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
+    // Pass 2: extraction (cab crate requires re-opening for each file read).
+    for (idx, (name, safe)) in planned.iter().enumerate() {
         if let Some(pb) = pb.as_ref() {
-            pb.set_message(format!("{} ({}/{})", name, idx + 1, total_files));
+            pb.set_message(format!("{} ({}/{})", safe.display(), idx + 1, total_files));
         }
 
         // Re-open cabinet to read the file (cab crate limitation)
@@ -489,7 +661,7 @@ fn extract_cab_sync(cab_path: &Path, target_dir: &Path, show_progress: bool) -> 
             .read_file(name)
             .map_err(|e| MsvcKitError::Cab(format!("Failed to read file {}: {}", name, e)))?;
 
-        let mut out_file = File::create(&out_path)?;
+        let mut out_file = anchor.create_file_replacing(&safe.to_path_buf())?;
         let mut buffer = [0u8; ext_const::EXTRACT_BUFFER_SIZE];
         loop {
             let n = reader
@@ -500,6 +672,7 @@ fn extract_cab_sync(cab_path: &Path, target_dir: &Path, show_progress: bool) -> 
             }
             out_file.write_all(&buffer[..n])?;
         }
+        out_file.sync_all()?;
 
         if let Some(pb) = pb.as_ref() {
             pb.inc(1);
@@ -533,6 +706,7 @@ mod tests {
     #[allow(unused_imports)]
     use tempfile::TempDir;
 
+    #[cfg(windows)]
     #[test]
     fn test_windows_installer_code_explanations() {
         assert!(explain_windows_installer_code(Some(1603)).contains("fatal"));
@@ -542,6 +716,7 @@ mod tests {
         assert!(explain_windows_installer_code(None).contains("non-zero"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_prefer_shorter_path() {
         let original = Path::new(
@@ -559,6 +734,24 @@ mod tests {
         );
         assert_eq!(prefer_shorter_path(original, Some(longer)), original);
         assert_eq!(prefer_shorter_path(original, None), original);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_msiexec_args_are_administrative_with_verbose_log() {
+        let msi = Path::new("C:/downloads/sdk/fixture.msi");
+        let target = Path::new("C:/msvc-kit/target");
+        let log = Path::new("C:/downloads/sdk/msvc-kit-fixture.msi.log");
+        let args = msiexec_args(msi, target, log);
+        assert_eq!(args.len(), 6);
+        assert_eq!(args[0], "/a");
+        assert_eq!(args[2], "/qn");
+        assert_eq!(args[3], format!("TARGETDIR={}", msiexec_path_arg(target)));
+        assert!(!args[3].contains("TARGETDIR=TARGETDIR="));
+        assert_eq!(args[4], "/L*V");
+        assert_eq!(args[5], msiexec_path_arg(log));
+        assert!(!args.iter().any(|a| a == "/i"));
+        assert!(!args.iter().any(|a| a.contains("runas")));
     }
 
     #[cfg(windows)]
@@ -626,6 +819,7 @@ mod tests {
                 "C:/msvc-kit/downloads/sdk/Installers/WinRT Intellisense UAP - en-us-x86_en-us.msi",
             ),
             Path::new("C:/msvc-kit"),
+            Path::new("C:/msvc-kit/msvc-kit-winrt.log"),
         );
         assert!(message_1603.contains("1603"));
         assert!(message_1603.contains("shorter --target-dir"));
@@ -641,6 +835,7 @@ mod tests {
             "Application Verifier arm64 External Package (DesktopEditions)-arm64_en-us.msi",
             Path::new("C:/msvc-kit/downloads/sdk/Installers/Application Verifier arm64 External Package (DesktopEditions)-arm64_en-us.msi"),
             Path::new("C:/msvc-kit"),
+            Path::new("C:/msvc-kit/msvc-kit-appver.log"),
         );
         assert!(message_1619.contains("1619"));
         assert!(message_1619.contains("downloads/sdk cache"));

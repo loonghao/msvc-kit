@@ -35,3 +35,6 @@ jobs:
 
       - name: Run cargo audit
         run: vx just audit
+        # Fails the job on vulnerabilities or unmaintained-dependency warnings
+        # (--deny warnings). Runs on the committed Cargo.lock, not a regenerated
+        # one, so a lockfile drift cannot silently re-audit different dependencies.

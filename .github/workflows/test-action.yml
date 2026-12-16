@@ -1,19 +1,14 @@
 name: Test Action
 on:
-  pull_request:
-    paths:
-      - 'action.yml'
-      - 'scripts/action-*.ps1'
-      - 'tests/action-contract-tests.ps1'
-      - 'src/**'
-      - 'Cargo.*'
-      - '.github/workflows/test-action.yml'
+  # Called by pr-checks.yml when action-relevant files change, so the action
+  # integration matrix participates in the PR Ready gate instead of being a
+  # separate check that the summary never sees. Keep workflow_dispatch for
+  # manual runs; the standalone pull_request trigger was removed to avoid
+  # running the 60-minute matrix twice on the same PR.
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
 jobs:
   test-action:
     name: Action (${{ matrix.components }}, x64 to ${{ matrix.arch }})

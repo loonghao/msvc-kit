@@ -63,7 +63,19 @@ After extracting a package, a marker file is created:
 └── package3.cab.done
 ```
 
-Re-running extraction skips packages with existing markers.
+The current on-disk marker schema is `msvc-kit.extraction-marker.v2` and records
+the source digest alongside the source name. A valid v2 marker can skip a
+package that was already extracted from identical bytes; legacy markers are
+handled conservatively. Extraction validates paths before writing and refuses
+reparse points in the staging tree.
+
+## Content-Addressed Blob Store
+
+In addition to the download cache, `msvc-kit cache import|verify|gc` maintains a
+SHA-256 keyed blob store beside the manifest cache. GC is dry-run by default;
+see [Plan, Apply & Cache](./cli-plan-apply-cache.md) for commands and safety
+behavior.
+
 
 ## Cache Management
 

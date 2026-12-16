@@ -1,6 +1,29 @@
 //! Installation and extraction functionality
 
+pub mod cas;
+mod contracts;
+pub mod detection;
 mod extractor;
+pub mod lock_v2;
+pub mod maintenance;
+pub mod msi;
+#[cfg(any(windows, test))]
+mod msi_stage;
+mod path_safety;
+pub mod plan;
+pub mod provider;
+pub mod pruning;
+pub mod resolver;
+pub(crate) mod secure_fs;
+pub mod transaction;
+
+pub use plan::{
+    apply_install_plan, apply_install_plan_with_cache, create_install_plan,
+    create_install_plan_with_profile, load_and_verify_plan, revalidate_plan,
+    verify_downloaded_against_plan, ApplyReport, DiskUsageEstimate, InstallPlanDocument,
+    PlanAction, PlanActionKind, PlanOptions, PlanPayload, PlanRequest, PlanRevalidation,
+    PrivilegeRequirement, ResolvedSummary,
+};
 
 use futures::{stream, StreamExt};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
@@ -14,7 +37,9 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::constants::{extraction as ext_const, progress as progress_const};
 use crate::error::Result;
 use crate::version::Architecture;
+use secure_fs::SecureRoot;
 
+pub use contracts::{InstalledFileEntry, InstalledManifest, INSTALLED_MANIFEST_SCHEMA};
 pub use extractor::{extract_cab, extract_msi, extract_vsix, get_extractor};
 use extractor::{
     extract_cab_with_progress, extract_msi_with_progress, extract_vsix_with_progress,
@@ -24,14 +49,14 @@ use extractor::{
 const SDK_OPTIONAL_MSI_SKIP_PATTERNS: &[&str] = &["application verifier", "winrt intellisense"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SdkExtractionAction {
+pub(crate) enum SdkExtractionAction {
     Extract,
     KeepSourceMedia,
     SkipOptional,
     SkipUnsupported,
 }
 
-fn classify_sdk_payload_for_extraction(file: &Path) -> SdkExtractionAction {
+pub(crate) fn classify_sdk_payload_for_extraction(file: &Path) -> SdkExtractionAction {
     let extension = file
         .extension()
         .and_then(|e| e.to_str())
@@ -111,6 +136,46 @@ async fn extract_package_with_progress(
         "vsix" | "zip" => extract_vsix_with_progress(file, target_dir, show_progress).await,
         "msi" => extract_msi_with_progress(file, target_dir, show_progress).await,
         "cab" => extract_cab_with_progress(file, target_dir, show_progress).await,
+        _ => {
+            tracing::warn!("Unknown file type: {:?}, skipping extraction", file);
+            Ok(())
+        }
+    }
+}
+
+/// Extract a package into an already-opened secure staging anchor.
+///
+/// VSIX/ZIP and CAB extraction perform every write relative to the anchor's
+/// directory handle, so a reparse point substituted under the staging root
+/// cannot redirect extracted files. MSI administrative extraction is delegated
+/// to the Windows Installer engine, which writes by path; the staged tree is
+/// still enumerated and hashed through the secure root afterwards, so a
+/// misdirected extraction cannot reach the commit path (see the audit
+/// document's known limitations).
+async fn extract_package_secure(
+    anchor: &SecureRoot,
+    file: &Path,
+    show_progress: bool,
+    expected_sha256: Option<&str>,
+) -> Result<()> {
+    let extension = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    match extension.as_str() {
+        "vsix" | "zip" => extractor::extract_vsix_sync_into(anchor, file, show_progress),
+        "cab" => extractor::extract_cab_sync_into(anchor, file, show_progress),
+        "msi" => {
+            extractor::extract_msi_with_progress_and_digest(
+                file,
+                anchor.path(),
+                show_progress,
+                expected_sha256,
+            )
+            .await
+        }
         _ => {
             tracing::warn!("Unknown file type: {:?}, skipping extraction", file);
             Ok(())
@@ -350,12 +415,290 @@ impl InstallInfo {
     }
 }
 
+/// Validate the downloader-provided digest map against the plan-pinned
+/// payloads before extraction. Every downloaded file must have exactly one
+/// official digest entry, and that entry must equal the corresponding plan
+/// digest. A missing, ambiguous, or disagreeing entry fails closed.
+pub fn validate_plan_digests(
+    component: &str,
+    downloaded_files: &[PathBuf],
+    digests: &std::collections::HashMap<PathBuf, String>,
+    plan: &InstallPlanDocument,
+) -> Result<()> {
+    let planned: Vec<&plan::PlanPayload> = plan
+        .resolved
+        .payloads
+        .iter()
+        .filter(|payload| payload.component == component)
+        .collect();
+    if downloaded_files.len() != planned.len() {
+        return Err(crate::error::MsvcKitError::Other(format!(
+            "Install plan mismatch for {component}: downloaded {} files but the plan pins {}",
+            downloaded_files.len(),
+            planned.len()
+        )));
+    }
+    for file in downloaded_files {
+        let name = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let payload = planned
+            .iter()
+            .find(|payload| payload.file_name == name)
+            .ok_or_else(|| {
+                crate::error::MsvcKitError::Other(format!(
+                    "Install plan mismatch for {component}: downloaded file {name:?} is not pinned by the plan"
+                ))
+            })?;
+        let expected_sha = payload.sha256.as_deref().ok_or_else(|| {
+            crate::error::MsvcKitError::Other(format!(
+                "Install plan payload {name} has no digest to verify against"
+            ))
+        })?;
+        let matches: Vec<&String> = digests
+            .iter()
+            .filter(|(key, _)| *key == file || key.file_name() == file.file_name())
+            .map(|(_, digest)| digest)
+            .collect();
+        if matches.len() != 1 {
+            return Err(crate::error::MsvcKitError::Other(format!(
+                "Install plan payload {name}: expected exactly one official downloader digest, found {}",
+                matches.len()
+            )));
+        }
+        if !matches[0].eq_ignore_ascii_case(expected_sha) {
+            return Err(crate::error::MsvcKitError::Other(format!(
+                "Install plan payload {name}: downloader digest {} disagrees with plan digest {}",
+                matches[0], expected_sha
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Shared execution boundary for CLI `plan apply`: verify downloaded bytes
+/// and downloader-provided official digests against the plan, then extract
+/// through the digest-aware transaction path. Both the CLI and regression
+/// tests call this helper so the tested path is the production path.
+#[doc(hidden)]
+pub async fn apply_download_with_plan(
+    component: &str,
+    info: &mut InstallInfo,
+    digests: &std::collections::HashMap<PathBuf, String>,
+    plan: &InstallPlanDocument,
+    profile: crate::installer::pruning::PruningProfile,
+) -> Result<()> {
+    verify_downloaded_against_plan(component, &info.downloaded_files, plan).await?;
+    validate_plan_digests(component, &info.downloaded_files, digests, plan)?;
+    match component {
+        "msvc" => extract_and_finalize_msvc_with_digests_and_profile(info, digests, profile).await,
+        "sdk" => extract_and_finalize_sdk_with_digests_and_profile(info, digests, profile).await,
+        other => Err(crate::error::MsvcKitError::Other(format!(
+            "Unsupported apply component {other:?}"
+        ))),
+    }
+}
+
 /// Extract MSVC packages and finalize InstallInfo with actual version
 ///
 /// This function:
 /// 1. Extracts downloaded packages to the target directory
 /// 2. Scans for the MSVC version directory to get the full version number
 /// 3. Updates InstallInfo with the complete version and correct paths
+/// Install MSVC through a journaled transaction using verified payload
+/// digests from the download context. This is the default path for the CLI and
+/// bundle; the public [`extract_and_finalize_msvc`] keeps the legacy
+/// extraction path for library callers that do not carry digests.
+#[doc(hidden)]
+pub async fn extract_and_finalize_msvc_with_digests(
+    info: &mut InstallInfo,
+    digests: &std::collections::HashMap<PathBuf, String>,
+) -> Result<()> {
+    extract_and_finalize_msvc_with_digests_and_profile(
+        info,
+        digests,
+        crate::installer::pruning::PruningProfile::Full,
+    )
+    .await
+}
+
+/// Like [`extract_and_finalize_msvc_with_digests`] but with an explicit
+/// staging-only pruning profile (spec 06 section 1.5).
+#[doc(hidden)]
+pub async fn extract_and_finalize_msvc_with_digests_and_profile(
+    info: &mut InstallInfo,
+    digests: &std::collections::HashMap<PathBuf, String>,
+    profile: crate::installer::pruning::PruningProfile,
+) -> Result<()> {
+    let target_dir = &info.install_path;
+    tracing::info!("Extracting MSVC packages to {:?}", target_dir);
+
+    transaction::recover_pending(target_dir).await?;
+    let arch = info.arch;
+    let mut tx =
+        transaction::Transaction::begin(target_dir, "download", transaction::FaultHook::none())?;
+    let mut staged = tx
+        .stage_package("msvc", &info.downloaded_files, digests, |_| true)
+        .await?;
+    // Record the selection (full version comes from the staged tree) so the
+    // installed manifest can be verified/cleaned/repaired per selection.
+    tx.set_selection(
+        "msvc",
+        &staged_msvc_version(&staged).unwrap_or_else(|| info.version.clone()),
+        arch.msvc_host_dir(),
+        &arch.to_string(),
+    );
+    {
+        // §3 R: prune on the staged tree only, with the *selected* full
+        // version, explicit host and target. `full` is the default and never
+        // prunes; a caller with evidence may opt into another profile.
+        let context = crate::installer::pruning::PruningContext {
+            msvc_version: staged_msvc_version(&staged),
+            sdk_version: None,
+            host: Some(arch.msvc_host_dir().to_string()),
+            target: Some(arch.to_string()),
+            selected_arches: selected_arch_set(arch),
+        };
+        let removed = tx.prune_staged(&mut staged, profile, &context).await?;
+        if !removed.is_empty() {
+            tracing::info!("Pruned {} staged file(s) before commit", removed.len());
+        }
+    }
+    let merged = tx.merge(std::slice::from_ref(&staged))?;
+    if let Err(error) = tx.commit(&merged).await {
+        if transaction::journal_has_committed(tx.journal_path()) {
+            tracing::warn!("Transaction committed; post-commit step failed: {}", error);
+        } else if let Err(rollback) = tx.rollback(&error.to_string()).await {
+            tracing::error!("Rollback failed: {}", rollback);
+        }
+        return Err(error);
+    }
+
+    // Determine the full MSVC version from the committed tree.
+    let vc_tools_path = target_dir.join("VC").join("Tools").join("MSVC");
+    if vc_tools_path.exists() {
+        let mut entries = tokio::fs::read_dir(&vc_tools_path).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            if entry.file_type().await?.is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    info.version = name.to_string();
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Derive the full MSVC toolset version from the staged file list, e.g.
+/// `VC/Tools/MSVC/14.44.34823/bin/...` -> `14.44.34823`. Pruning runs before
+/// the commit, so the target root does not have the tree yet.
+fn staged_msvc_version(staged: &transaction::StagedPackage) -> Option<String> {
+    for file in &staged.files {
+        let rel = file.relative.to_string_lossy().replace('\\', "/");
+        let lower = rel.to_ascii_lowercase();
+        let prefix = "vc/tools/msvc/";
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if let Some(version) = rest.split('/').next() {
+                if !version.is_empty() {
+                    // Return the original-case component from the real path.
+                    return Some(rest_original_component(&rel, prefix.len()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Take the first path component after `skip` from the original-case path.
+fn rest_original_component(rel: &str, skip: usize) -> String {
+    rel.get(skip..)
+        .unwrap_or(rel)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The raw arch forms this install selected (for `selected_arches`).
+fn selected_arch_set(arch: crate::version::Architecture) -> std::collections::BTreeSet<String> {
+    let mut set = std::collections::BTreeSet::new();
+    set.insert(arch.to_string());
+    set
+}
+
+/// SDK counterpart of [`extract_and_finalize_msvc_with_digests`].
+#[doc(hidden)]
+pub async fn extract_and_finalize_sdk_with_digests(
+    info: &InstallInfo,
+    digests: &std::collections::HashMap<PathBuf, String>,
+) -> Result<()> {
+    extract_and_finalize_sdk_with_digests_and_profile(
+        info,
+        digests,
+        crate::installer::pruning::PruningProfile::Full,
+    )
+    .await
+}
+
+/// Like [`extract_and_finalize_sdk_with_digests`] but with an explicit
+/// staging-only pruning profile (spec 06 section 1.5).
+#[doc(hidden)]
+pub async fn extract_and_finalize_sdk_with_digests_and_profile(
+    info: &InstallInfo,
+    digests: &std::collections::HashMap<PathBuf, String>,
+    profile: crate::installer::pruning::PruningProfile,
+) -> Result<()> {
+    let target_dir = &info.install_path;
+    tracing::info!("Extracting Windows SDK packages to {:?}", target_dir);
+
+    transaction::recover_pending(target_dir).await?;
+    let arch = info.arch;
+    let mut tx =
+        transaction::Transaction::begin(target_dir, "download", transaction::FaultHook::none())?;
+    let sdk_files = sdk_payloads_to_extract(&info.downloaded_files);
+    let mut staged = tx
+        .stage_package("sdk", &sdk_files, digests, |payload| {
+            matches!(
+                classify_sdk_payload_for_extraction(payload),
+                SdkExtractionAction::Extract
+            )
+        })
+        .await?;
+    tx.set_selection(
+        "sdk",
+        &info.version,
+        arch.msvc_host_dir(),
+        &arch.to_string(),
+    );
+    {
+        // §3 R: prune on the staged tree only, with the selected full version
+        // and explicit host/target injected from the production context.
+        let context = crate::installer::pruning::PruningContext {
+            msvc_version: None,
+            sdk_version: Some(info.version.clone()),
+            host: Some(arch.msvc_host_dir().to_string()),
+            target: Some(arch.to_string()),
+            selected_arches: selected_arch_set(arch),
+        };
+        let removed = tx.prune_staged(&mut staged, profile, &context).await?;
+        if !removed.is_empty() {
+            tracing::info!("Pruned {} staged SDK file(s) before commit", removed.len());
+        }
+    }
+    let merged = tx.merge(std::slice::from_ref(&staged))?;
+    if let Err(error) = tx.commit(&merged).await {
+        if transaction::journal_has_committed(tx.journal_path()) {
+            tracing::warn!("Transaction committed; post-commit step failed: {}", error);
+        } else if let Err(rollback) = tx.rollback(&error.to_string()).await {
+            tracing::error!("Rollback failed: {}", rollback);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub async fn extract_and_finalize_msvc(info: &mut InstallInfo) -> Result<()> {
     let target_dir = &info.install_path;
 

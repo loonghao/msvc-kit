@@ -105,6 +105,7 @@ pub async fn save_activation_script(
 
 /// Write environment variables to Windows registry (user level)
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn write_to_registry(env: &MsvcEnvironment) -> Result<()> {
     use winreg::enums::*;
     use winreg::RegKey;
@@ -149,6 +150,7 @@ fn broadcast_environment_change() {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub fn write_to_registry(_env: &MsvcEnvironment) -> Result<()> {
     Err(MsvcKitError::UnsupportedPlatform(
         "Registry operations are only supported on Windows".to_string(),

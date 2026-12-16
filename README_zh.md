@@ -42,8 +42,11 @@ msvc-kit setup --script --shell powershell | Invoke-Expression
 - **多格式解压** - 支持 VSIX、MSI、CAB
 - **Visual Studio channel 选择** - 自动选择最新已发布的 channel（VS 2026 / VS 2022），也可用 `--vs-channel` 固定
 - **哈希校验** - SHA256 验证
+- **安装计划与干跑** - `msvc-kit plan` 可输出稳定、机器可读的计划文档（`--format json`）；`msvc-kit apply --check-only` 可只复核不安装
+- **事务安装与恢复** - 分阶段解压、预写日志、回滚，中断后下次安装自动恢复
+- **内容寻址缓存与维护** - `msvc-kit cache import|verify|gc`、清单驱动的 `clean`，以及针对安装树的 `verify`/`repair`
+- **构建 profile 与裁剪** - 依赖解析构建 profile 与仅作用于 staging 的裁剪（`full`、`portable`、`minimal`、`custom`）
 - **自动更新** - 基于 [axoupdater](https://github.com/axodotdev/axoupdater)，兼容 cargo-dist 发布流程
-
 
 ## 安装
 
@@ -94,8 +97,6 @@ vx just ci
 
 ## 快速开始 (CLI)
 
-
-
 ### 下载
 
 ```bash
@@ -138,6 +139,36 @@ msvc-kit download --exclude-pattern arm64
 和 `custom:<pattern>`。
 
 > **注意：** MSVC 版本可以使用短格式（如 `14.44`），会自动解析到最新构建版本；也可以使用完整格式（如 `14.44.34823`）指定特定构建。
+
+#### 安装计划与执行
+
+`plan` 只解析版本与包，不下载 payload、不写目标目录。默认输出带 `plan_id` 的可读摘要；`--format json` 输出规范计划文档，
+`--output FILE` 把计划 JSON 写入文件。
+`--no-cache` 会用全新临时目录拉取 manifest，既不读也不写持久 manifest 缓存。
+
+```bash
+msvc-kit plan --msvc-version 14.44 --sdk-version 10.0.26100.0 --arch x64
+msvc-kit plan --format json --output install-plan.json
+msvc-kit plan --profile cpp-spectre --no-cache
+
+# 只复核已保存的计划，不安装、不下载 payload
+msvc-kit apply install-plan.json --check-only
+
+# 按计划里固定的版本/URL/SHA256 执行，不再重新解析 "latest"
+msvc-kit apply install-plan.json
+```
+
+`apply` 会校验计划 schema 与内容身份，拒绝有阻塞冲突的计划，并复核 manifest
+摘要、待复用缓存 payload 的哈希以及剩余空间；不匹配即判为 stale，需重跑 `plan`。
+`apply --prune-profile` 选择仅作用于 staging 的裁剪 profile（默认 `full`）。
+
+`--profile` 支持 `c-native`、`cpp-native`、`cpp-desktop`、`cpp-mfc`、
+`cpp-spectre` 和 `cross-arm64`。`cross-arm64` 固定目标架构为 `arm64`，
+`cpp-spectre` 会追加 Spectre 组件。`--include-component` 与
+`--exclude-pattern` 在 `plan` / `download` 上仍可作为覆盖项。
+
+完整命令参考、缓存命令、裁剪 profile 与库 API 见
+[Plan、Apply 与缓存（英文）](docs/guide/cli-plan-apply-cache.md)。
 
 #### Windows SDK 解压说明
 
@@ -190,7 +221,6 @@ eval "$(msvc-kit setup --script --shell bash)"
 msvc-kit setup --persistent
 ```
 
-
 ### 创建可移植 Bundle
 
 创建包含 MSVC 工具链的独立 bundle，可在任何地方使用：
@@ -233,7 +263,6 @@ source setup.sh    # Bash/WSL
 cl /nologo test.c
 ```
 
-
 ### 查看版本
 
 ```bash
@@ -249,6 +278,35 @@ msvc-kit clean --sdk-version 10.0.26100.0  # 删除指定 SDK 版本
 msvc-kit clean --all                  # 删除所有已安装版本
 msvc-kit clean --all --cache          # 同时清理下载缓存
 ```
+
+`clean` 由安装清单驱动：只删除清单中登记且字节哈希仍与安装时一致的文件；
+被修改过或未登记的文件会保留并报告。`--cache` 是单独、显式的下载缓存清理。
+
+### 校验与修复
+
+```bash
+msvc-kit verify                       # 按安装清单校验已安装文件
+msvc-kit verify --format json         # 机器可读的差异输出
+msvc-kit repair                       # 从缓存重放载荷修复损坏/缺失文件
+```
+
+`verify` 在该选择所属目录树内报告 `missing`、`modified` 与 `extra` 文件，
+发现差异时返回非零退出码。`repair` 要求清单记录的源载荷仍在本地
+`downloads/` 缓存中；载荷缺失或哈希不符时直接拒绝修复。
+
+#### 内容寻址缓存
+
+```bash
+msvc-kit cache import path/to/payload.vsix   # 按 SHA-256 导入 blob（可重复运行）
+msvc-kit cache verify                        # 重哈希所有 blob，损坏的隔离
+msvc-kit cache verify <digest>               # 校验单个 digest
+msvc-kit cache gc                            # 仅报告可清理 blob（dry-run）
+msvc-kit cache gc --apply                    # 真正删除未引用的 blob
+```
+
+`cache gc` 默认只报告，删除必须显式加 `--apply`。blob store 位于所配置的
+manifest 缓存目录旁边。pins 文件损坏时 GC 拒绝清理，保留较新的 blob，
+且不会跟随符号链接/junction 跑出缓存根目录。
 
 ### 配置
 

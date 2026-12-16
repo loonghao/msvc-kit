@@ -111,7 +111,12 @@ impl SdkDownloader {
     }
 
     /// Internal download implementation
-    async fn download_impl(&self) -> Result<InstallInfo> {
+    async fn download_impl_with_digests(
+        &self,
+    ) -> Result<(
+        InstallInfo,
+        std::collections::HashMap<std::path::PathBuf, String>,
+    )> {
         // Check for dry-run mode
         if self.downloader.options.dry_run {
             let preview = self.preview().await?;
@@ -125,13 +130,16 @@ impl SdkDownloader {
                     humansize::format_size(pkg.size, humansize::BINARY)
                 );
             }
-            return Ok(InstallInfo {
-                component_type: "sdk".to_string(),
-                version: preview.version,
-                install_path: self.downloader.options.target_dir.clone(),
-                downloaded_files: vec![],
-                arch: self.downloader.options.arch,
-            });
+            return Ok((
+                InstallInfo {
+                    component_type: "sdk".to_string(),
+                    version: preview.version,
+                    install_path: self.downloader.options.target_dir.clone(),
+                    downloaded_files: vec![],
+                    arch: self.downloader.options.arch,
+                },
+                std::collections::HashMap::new(),
+            ));
         }
 
         // Use custom cache dir if a cache_manager was injected
@@ -202,33 +210,47 @@ impl SdkDownloader {
         );
 
         // Download all packages
-        let downloaded_files = self
+        let (downloaded_files, digests) = self
             .downloader
-            .download_packages(&packages, &download_dir, "Windows SDK")
+            .download_packages_with_digests(&packages, &download_dir, "Windows SDK")
             .await?;
 
         tracing::info!("Downloaded {} SDK packages", downloaded_files.len());
 
         // Return InstallInfo with target_dir as install_path (not extracted yet)
-        Ok(InstallInfo {
-            component_type: "sdk".to_string(),
-            version,
-            install_path: self.downloader.options.target_dir.clone(),
-            downloaded_files,
-            arch: self.downloader.options.arch,
-        })
+        Ok((
+            InstallInfo {
+                component_type: "sdk".to_string(),
+                version,
+                install_path: self.downloader.options.target_dir.clone(),
+                downloaded_files,
+                arch: self.downloader.options.arch,
+            },
+            digests,
+        ))
     }
 
     /// Download Windows SDK components
     pub async fn download(&self) -> Result<InstallInfo> {
-        self.download_impl().await
+        Ok(self.download_impl_with_digests().await?.0)
+    }
+
+    /// Download SDK components and return verified payload digests (internal).
+    #[doc(hidden)]
+    pub async fn download_with_digests(
+        &self,
+    ) -> Result<(
+        InstallInfo,
+        std::collections::HashMap<std::path::PathBuf, String>,
+    )> {
+        self.download_impl_with_digests().await
     }
 }
 
 #[async_trait]
 impl ComponentDownloader for SdkDownloader {
     async fn download(&self) -> Result<InstallInfo> {
-        self.download_impl().await
+        self.download().await
     }
 
     fn component_type(&self) -> ComponentType {

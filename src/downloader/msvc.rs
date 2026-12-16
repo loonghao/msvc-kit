@@ -97,8 +97,13 @@ impl MsvcDownloader {
         })
     }
 
-    /// Internal download implementation
-    async fn download_impl(&self) -> Result<InstallInfo> {
+    /// Internal download implementation returning verified payload digests.
+    async fn download_impl_with_digests(
+        &self,
+    ) -> Result<(
+        InstallInfo,
+        std::collections::HashMap<std::path::PathBuf, String>,
+    )> {
         // Check for dry-run mode
         if self.downloader.options.dry_run {
             let preview = self.preview().await?;
@@ -112,13 +117,16 @@ impl MsvcDownloader {
                     humansize::format_size(pkg.size, humansize::BINARY)
                 );
             }
-            return Ok(InstallInfo {
-                component_type: "msvc".to_string(),
-                version: preview.version,
-                install_path: self.downloader.options.target_dir.clone(),
-                downloaded_files: vec![],
-                arch: self.downloader.options.arch,
-            });
+            return Ok((
+                InstallInfo {
+                    component_type: "msvc".to_string(),
+                    version: preview.version,
+                    install_path: self.downloader.options.target_dir.clone(),
+                    downloaded_files: vec![],
+                    arch: self.downloader.options.arch,
+                },
+                std::collections::HashMap::new(),
+            ));
         }
 
         // Use custom cache dir if a cache_manager was injected
@@ -213,34 +221,49 @@ impl MsvcDownloader {
         );
 
         // Download all packages
-        let downloaded_files = self
+        let (downloaded_files, digests) = self
             .downloader
-            .download_packages(&packages, &download_dir, "MSVC")
+            .download_packages_with_digests(&packages, &download_dir, "MSVC")
             .await?;
 
         tracing::info!("Downloaded {} MSVC packages", downloaded_files.len());
 
         // Return InstallInfo with target_dir as install_path (not extracted yet)
         // The version is a prefix (e.g., "14.44"), full version will be determined after extraction
-        Ok(InstallInfo {
-            component_type: "msvc".to_string(),
-            version: version.clone(),
-            install_path: self.downloader.options.target_dir.clone(),
-            downloaded_files,
-            arch: self.downloader.options.arch,
-        })
+        Ok((
+            InstallInfo {
+                component_type: "msvc".to_string(),
+                version: version.clone(),
+                install_path: self.downloader.options.target_dir.clone(),
+                downloaded_files,
+                arch: self.downloader.options.arch,
+            },
+            digests,
+        ))
     }
 
     /// Download MSVC components
     pub async fn download(&self) -> Result<InstallInfo> {
-        self.download_impl().await
+        Ok(self.download_impl_with_digests().await?.0)
+    }
+
+    /// Download MSVC components and return verified payload digests keyed by
+    /// absolute path (internal: keeps the public `InstallInfo` shape stable).
+    #[doc(hidden)]
+    pub async fn download_with_digests(
+        &self,
+    ) -> Result<(
+        InstallInfo,
+        std::collections::HashMap<std::path::PathBuf, String>,
+    )> {
+        self.download_impl_with_digests().await
     }
 }
 
 #[async_trait]
 impl ComponentDownloader for MsvcDownloader {
     async fn download(&self) -> Result<InstallInfo> {
-        self.download_impl().await
+        self.download().await
     }
 
     fn component_type(&self) -> ComponentType {

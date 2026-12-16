@@ -174,10 +174,9 @@ update:
 outdated:
     vx cargo outdated
 
-# Security audit
+# Security audit (fail on vulnerabilities/unmaintained warnings; audit the committed lockfile)
 audit:
-    vx cargo generate-lockfile || true
-    vx cargo audit --deny warnings || true
+    vx cargo audit --deny warnings
 
 # Generate dependency tree
 tree:

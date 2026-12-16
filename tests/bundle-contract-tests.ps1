@@ -1,7 +1,27 @@
 # Exercise the workflow's actual PowerShell activation block with inherited tools.
+param(
+    [string]$WorkflowPath
+)
 $ErrorActionPreference = 'Stop'
 $repository = Split-Path -Parent $PSScriptRoot
-$lines = Get-Content -LiteralPath (Join-Path $repository '.github/workflows/bundle.yml')
+if (-not $WorkflowPath) { $WorkflowPath = Join-Path $repository '.github/workflows/bundle.yml' }
+$lines = Get-Content -LiteralPath $WorkflowPath
+
+# The workflow must define BUNDLE_DIR as a short, drive-rooted path. Without it
+# the bundle runs under the default workspace, where SDK 28000's deep MSI paths
+# push msiexec past MAX_PATH (Error 1304 -> 1603). The fixtures below inject
+# BUNDLE_DIR themselves, so without this assertion a workflow that drops the
+# env var would still pass the activation tests (a fixture-made blind spot).
+$bundleDirMatches = @($lines | Where-Object { $_ -match '^\s*BUNDLE_DIR:\s*(\S+)\s*$' })
+if ($bundleDirMatches.Count -ne 1) {
+    throw "bundle.yml must define exactly one BUNDLE_DIR env entry (found $($bundleDirMatches.Count))"
+}
+$null = $bundleDirMatches[0] -match '^\s*BUNDLE_DIR:\s*(\S+)\s*$'
+$bundleDirValue = $Matches[1]
+if ($bundleDirValue -notmatch '^[A-Za-z]:\\[^\\]+$' -or $bundleDirValue.Length -gt 16) {
+    throw "BUNDLE_DIR must be a short drive-rooted directory (got '$bundleDirValue')"
+}
+
 $step = [Array]::IndexOf($lines, '      - name: Validate setup.ps1 activates environment')
 if ($step -lt 0) { throw 'PowerShell activation workflow step is absent' }
 for ($start = $step + 1; $start -lt $lines.Count; $start++) {
@@ -58,6 +78,9 @@ try {
         $processInfo.WorkingDirectory = $root
         foreach ($argument in @('-NoProfile', '-File', $script)) { $processInfo.ArgumentList.Add($argument) }
         $processInfo.Environment['BUNDLE_ARCH'] = 'x64'
+        # The workflow's activation steps navigate to $env:BUNDLE_DIR; point
+        # it at this fixture's bundle so the extracted step runs unchanged.
+        $processInfo.Environment['BUNDLE_DIR'] = $bundle
         $processInfo.Environment['BUNDLE_CL'] = if ($fixture.NormalizeExpected) { Join-Path $selected '.\cl.exe' } else { $selectedCompiler }
         $process = [Diagnostics.Process]::Start($processInfo)
         $stdout = $process.StandardOutput.ReadToEndAsync()

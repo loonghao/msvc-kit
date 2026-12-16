@@ -1,0 +1,23 @@
+# cargo-audit configuration (project root `.cargo/audit.toml`).
+#
+# Three crates are flagged unmaintained with no fixed upgrade available:
+#   - basic-toml (RUSTSEC-2026-0374) — pulled in by askama_derive (build-time
+#     template rendering); askama has no release that drops it. Replacing the
+#     TOML parser here means porting askama's derive macros, out of scope.
+#   - bincode (RUSTSEC-2025-0141) — direct dependency, used for CAS blob
+#     serialization (installer/cas.rs) and downloader index persistence
+#     (downloader/index.rs). Replacing it (postcard/rmp-serde) touches every
+#     encode/decode call site; deferred to a follow-up.
+#   - chrono (RUSTSEC-2026-0543) — direct dependency, used throughout for
+#     timestamps (DateTime<Utc>, Utc::now(), RFC3339). Widespread usage;
+#     migration is a large refactor deferred to a follow-up.
+#
+# Ignoring them keeps the audit job fail-closed on NEW advisories while not
+# blocking the build on crates that have no upgrade path yet.
+
+[advisories]
+ignore = [
+  "RUSTSEC-2026-0374", # basic-toml unmaintained
+  "RUSTSEC-2025-0141", # bincode unmaintained
+  "RUSTSEC-2026-0543", # chrono unmaintained
+]

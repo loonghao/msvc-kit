@@ -397,11 +397,83 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
 
+  # Non-Windows guard. See ci.yml: MsiexecBackend is cfg(windows) and a
+  # shared-module import must not assume a Windows target. The full Linux
+  # test suite runs here too — `cargo check` alone never executes path-
+  # handling code, which is exactly what silently breaks on non-Windows.
+  linux-check:
+    name: Linux check + tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup vx
+        uses: loonghao/vx@v0.9.37
+        with:
+          version: '0.9.37'
+          cache: false
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup tools (vx)
+        run: vx setup
+
+      - name: Report rustc version
+        run: vx cargo --version
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cargo check (Linux)
+        run: vx just check-workspace
+
+      - name: Cargo test (Linux)
+        run: vx cargo test --all-features --no-fail-fast
+
+
+  # Action integration matrix (60 min, 5 targets) is expensive, so it is
+  # called only when action-relevant files change — but it is called from
+  # this workflow so its result is part of the PR Ready gate instead of a
+  # separate check the summary never sees.
+  changes:
+    name: Detect action-relevant changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      action: ${{ steps.detect.outputs.action }}
+    steps:
+      - name: Detect
+        id: detect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            echo "action=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[].filename')
+          if echo "$files" | grep -qE '^(action\.yml|scripts/action-.*\.ps1|tests/action-contract-tests\.ps1|src/|Cargo\.|\.github/workflows/test-action\.yml)'; then
+            echo "action=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "action=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  test-action:
+    name: Test Action (reusable)
+    needs: changes
+    if: needs.changes.outputs.action == 'true'
+    uses: ./.github/workflows/test-action.yml
+
+
   # Final gate
   pr-ready:
     name: PR Ready
     runs-on: ubuntu-latest
-    needs: [pre-build, quick-checks, clippy, rust-tests, python-tests, docs-build, vx-check]
+    needs: [pre-build, quick-checks, clippy, rust-tests, python-tests, docs-build, vx-check, linux-check, changes, test-action]
     if: always()
     steps:
       - name: Check results
@@ -413,6 +485,10 @@ jobs:
           PYTHON_TESTS_RESULT: ${{ needs.python-tests.result }}
           DOCS_BUILD_RESULT: ${{ needs.docs-build.result }}
           VX_CHECK_RESULT: ${{ needs.vx-check.result }}
+          LINUX_CHECK_RESULT: ${{ needs.linux-check.result }}
+          TEST_ACTION_RESULT: ${{ needs.test-action.result }}
+          TEST_ACTION_REQUESTED: ${{ needs.changes.outputs.action }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
         run: |
           echo "## PR Check Results" >> "$GITHUB_STEP_SUMMARY"
 
@@ -423,6 +499,16 @@ jobs:
             local result=$2
             if [[ "$result" == "success" ]]; then
               echo "- ✅ $job_name" >> "$GITHUB_STEP_SUMMARY"
+            elif [[ "$job_name" == "test-action" && "$result" == "skipped" ]]; then
+              # A skipped action test is only acceptable when the path filter
+              # excluded it (no action-relevant files changed); a skipped
+              # action check on an action-relevant PR is a silent miss.
+              if [[ "$TEST_ACTION_REQUESTED" == "false" ]]; then
+                echo "- ⏭️ $job_name (path-filtered)" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "- ❌ $job_name (skipped without path filter)" >> "$GITHUB_STEP_SUMMARY"
+                failed=1
+              fi
             elif [[ "$result" == "skipped" ]]; then
               echo "- ⏭️ $job_name (skipped)" >> "$GITHUB_STEP_SUMMARY"
             else
@@ -438,6 +524,9 @@ jobs:
           check_result "python-tests" "$PYTHON_TESTS_RESULT"
           check_result "docs-build" "$DOCS_BUILD_RESULT"
           check_result "vx-check" "$VX_CHECK_RESULT"
+          check_result "linux-check" "$LINUX_CHECK_RESULT"
+          check_result "changes" "$CHANGES_RESULT"
+          check_result "test-action" "$TEST_ACTION_RESULT"
 
           echo "" >> "$GITHUB_STEP_SUMMARY"
 

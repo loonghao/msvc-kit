@@ -75,7 +75,7 @@ pub mod scripts;
 pub use layout::BundleLayout;
 pub use scripts::{generate_bundle_scripts, save_bundle_scripts, BundleScripts};
 
-use crate::downloader::{download_msvc, download_sdk, DownloadOptions};
+use crate::downloader::DownloadOptions;
 use crate::error::{MsvcKitError, Result};
 use crate::installer::InstallInfo;
 use crate::version::Architecture;
@@ -201,12 +201,14 @@ pub async fn create_bundle(options: BundleOptions) -> Result<BundleResult> {
     let download_opts = bundle_download_options(&options);
 
     // Download and extract MSVC
-    let mut msvc_info = download_msvc(&download_opts).await?;
-    crate::installer::extract_and_finalize_msvc(&mut msvc_info).await?;
+    let (mut msvc_info, msvc_digests) =
+        crate::downloader::download_msvc_with_digests(&download_opts).await?;
+    crate::installer::extract_and_finalize_msvc_with_digests(&mut msvc_info, &msvc_digests).await?;
 
     // Download and extract SDK
-    let sdk_info = download_sdk(&download_opts).await?;
-    crate::installer::extract_and_finalize_sdk(&sdk_info).await?;
+    let (sdk_info, sdk_digests) =
+        crate::downloader::download_sdk_with_digests(&download_opts).await?;
+    crate::installer::extract_and_finalize_sdk_with_digests(&sdk_info, &sdk_digests).await?;
 
     // Create bundle layout from the installed files
     let layout = BundleLayout::from_root_with_versions(
