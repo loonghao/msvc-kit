@@ -35,6 +35,28 @@ fn run_command(args: &[&str]) -> std::io::Result<std::process::Output> {
     Command::new(get_binary_path()).args(args).output()
 }
 
+const STUB_MSVC_VERSION: &str = "14.44.34823";
+const STUB_SDK_VERSION: &str = "10.0.26100.0";
+
+/// Build the minimal directory tree `setup` needs. It only needs the version
+/// directories to be enumerable; no real toolchain files are required.
+fn create_stub_install_tree(root: &std::path::Path) {
+    std::fs::create_dir_all(
+        root.join("VC")
+            .join("Tools")
+            .join("MSVC")
+            .join(STUB_MSVC_VERSION),
+    )
+    .expect("Failed to create stub MSVC directory");
+    std::fs::create_dir_all(
+        root.join("Windows Kits")
+            .join("10")
+            .join("Include")
+            .join(STUB_SDK_VERSION),
+    )
+    .expect("Failed to create stub SDK directory");
+}
+
 #[test]
 fn test_no_subcommand_exits_zero() {
     // Running without any subcommand should print help and exit with code 0
@@ -258,6 +280,117 @@ fn test_setup_without_installation_exits_nonzero() {
         stderr.contains("No MSVC installation found") || stderr.contains("not found"),
         "Expected error about missing installation"
     );
+}
+
+#[test]
+fn test_setup_portable_root_value_is_used_as_script_anchor() {
+    // CLI-layer regression for the `--portable-root` wiring: the value supplied
+    // on the command line must become the install-root anchor of the generated
+    // script. Before the fix the value was bound but discarded, so the script
+    // silently fell back to script-relative paths.
+    let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+    let install_dir = temp_dir.path().join("install");
+    create_stub_install_tree(&install_dir);
+
+    let anchor = "D:\\build\\runtime";
+    let output = run_command(&[
+        "setup",
+        "--dir",
+        install_dir.to_str().unwrap(),
+        "--msvc-version",
+        STUB_MSVC_VERSION,
+        "--sdk-version",
+        STUB_SDK_VERSION,
+        "--script",
+        "--shell",
+        "cmd",
+        "--portable-root",
+        anchor,
+    ])
+    .expect("Failed to run msvc-kit setup with --portable-root");
+
+    assert!(
+        output.status.success(),
+        "Expected exit code 0 for setup with --portable-root, got: {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let install_dir_str = install_dir.to_string_lossy();
+
+    // The supplied value must become the script's BUNDLE_ROOT and every
+    // toolchain path must follow it via the indirection.
+    assert!(
+        stdout.contains(&format!("set \"BUNDLE_ROOT={}\"", anchor)),
+        "The --portable-root value must anchor BUNDLE_ROOT in the generated script:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains(&format!(
+            "set \"VCToolsInstallDir=%BUNDLE_ROOT%\\VC\\Tools\\MSVC\\{}\"",
+            STUB_MSVC_VERSION
+        )),
+        "Toolchain paths must follow the portable-root anchor:\n{}",
+        stdout
+    );
+
+    // The original install directory must NOT leak into a portable script.
+    assert!(
+        !stdout.contains(install_dir_str.as_ref()),
+        "A portable-root script must not contain the resolved install directory:\n{}",
+        stdout
+    );
+    // A script-relative root (the buggy fallback) would be %~dp0, not the value.
+    assert!(
+        !stdout.contains("set \"BUNDLE_ROOT=%~dp0\""),
+        "The portable-root value must not be replaced by a script-relative root:\n{}",
+        stdout
+    );
+}
+
+#[test]
+fn test_setup_portable_root_empty_value_exits_nonzero() {
+    // CLI-layer regression for the empty-value path: an explicitly supplied
+    // but empty/whitespace `--portable-root` must be rejected instead of being
+    // silently ignored.
+    let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+    let install_dir = temp_dir.path().join("install");
+    create_stub_install_tree(&install_dir);
+
+    for empty_value in ["", "   "] {
+        let output = run_command(&[
+            "setup",
+            "--dir",
+            install_dir.to_str().unwrap(),
+            "--msvc-version",
+            STUB_MSVC_VERSION,
+            "--sdk-version",
+            STUB_SDK_VERSION,
+            "--script",
+            "--shell",
+            "cmd",
+            "--portable-root",
+            empty_value,
+        ])
+        .expect("Failed to run msvc-kit setup with empty --portable-root");
+
+        assert!(
+            !output.status.success(),
+            "Expected non-zero exit code for empty --portable-root ({:?}), got: {:?}",
+            empty_value,
+            output.status.code()
+        );
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--portable-root requires a non-empty path"),
+            "Expected a non-empty-path error for --portable-root {:?}, got:\n{}",
+            empty_value,
+            stderr
+        );
+    }
 }
 
 #[test]
