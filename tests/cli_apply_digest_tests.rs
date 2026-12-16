@@ -6,15 +6,29 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use msvc_kit::downloader::hash::compute_hash;
-use msvc_kit::installer::{apply_download_with_plan, InstallInfo};
-use msvc_kit::{create_install_plan, Architecture, MsvcKitError, PlanOptions, PruningProfile};
+use msvc_kit::installer::msi::{set_msi_extraction_hook, MsiExtractionHookGuard};
+use msvc_kit::installer::{
+    apply_download_with_plan, InstallInfo, InstalledManifest, INSTALLED_MANIFEST_SCHEMA,
+};
+use msvc_kit::{
+    create_install_plan, Architecture, InstallPlanDocument, MsvcKitError, PlanOptions,
+    PruningProfile,
+};
 
 const MSVC_PACKAGE_ID: &str = "Microsoft.VC.14.44.Tools.HostX64.TargetX64";
 const PAYLOAD_NAME: &str = "test-payload.vsix";
 const SDK_PAYLOAD_NAME: &str = "test-sdk-payload.cab";
 const PAYLOAD_ENTRY: &str = "VC/Tools/apply-boundary.txt";
+const SDK_MSI_NAME: &str = "test-sdk-payload.msi";
+const OPTIONAL_SDK_MSI_NAME: &str =
+    "Application Verifier x64 External Package (DesktopEditions)-x64_en-us.msi";
+/// A realistic SDK destination: the short-path MSI workspace exists exactly
+/// because these Reference/WinMD paths approach MAX_PATH.
+const SDK_MSI_ENTRY: &str = "Windows Kits/10/Redist/10.0.26100.0/ucrt/DLLs/x64/ucrtbase.dll";
+const SDK_MSI_OUTPUT: &[u8] = b"deterministic SDK MSI payload output";
 
 fn payload_bytes(name: &str) -> Vec<u8> {
     let file = tempfile::NamedTempFile::new().unwrap();
@@ -134,6 +148,130 @@ fn install_info(target: &Path, files: Vec<PathBuf>) -> InstallInfo {
         downloaded_files: files,
         arch: Architecture::X64,
     }
+}
+
+fn sdk_install_info(target: &Path, files: Vec<PathBuf>) -> InstallInfo {
+    InstallInfo {
+        component_type: "sdk".to_string(),
+        version: "10.0.26100.0".to_string(),
+        install_path: target.to_path_buf(),
+        downloaded_files: files,
+        arch: Architecture::X64,
+    }
+}
+
+/// The production SDK download directory: `downloads/sdk/{build}_{target}`.
+fn sdk_payload_path(target: &Path, name: &str) -> PathBuf {
+    target
+        .join("downloads")
+        .join("sdk")
+        .join("26100_x64")
+        .join(name)
+}
+
+/// One call observed at the MSI extraction boundary.
+#[derive(Debug, Clone)]
+struct MsiInvocation {
+    msi_path: PathBuf,
+    target_dir: PathBuf,
+    expected_sha256: Option<String>,
+    actual_sha256: String,
+}
+
+/// Install the controlled MSI extraction runner for the current thread.
+///
+/// The runner records the payload path, the extraction target and the
+/// official digest forwarded by transaction staging, verifies the bytes it
+/// received against that digest, and produces a minimal deterministic SDK
+/// tree in the extraction target (the short-path MSI workspace on Windows).
+/// No Windows Installer service is invoked.
+fn record_msi_extraction() -> (Arc<Mutex<Vec<MsiInvocation>>>, MsiExtractionHookGuard) {
+    let invocations = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&invocations);
+    let guard = set_msi_extraction_hook(Arc::new(
+        move |msi_path: &Path,
+              target_dir: &Path,
+              expected_sha256: Option<&str>|
+              -> msvc_kit::Result<()> {
+            let bytes = std::fs::read(msi_path)?;
+            sink.lock().unwrap().push(MsiInvocation {
+                msi_path: msi_path.to_path_buf(),
+                target_dir: target_dir.to_path_buf(),
+                expected_sha256: expected_sha256.map(str::to_string),
+                actual_sha256: compute_hash(&bytes),
+            });
+            let output = target_dir.join(SDK_MSI_ENTRY);
+            if let Some(parent) = output.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&output, SDK_MSI_OUTPUT)?;
+            Ok(())
+        },
+    ));
+    (invocations, guard)
+}
+
+/// A complete SDK MSI Apply fixture: served manifest, generated plan, and a
+/// downloaded payload at the production downloader path.
+struct SdkMsiApplyFixture {
+    _cache: tempfile::TempDir,
+    _root: tempfile::TempDir,
+    target: PathBuf,
+    plan: InstallPlanDocument,
+    payload_path: PathBuf,
+    digest: String,
+}
+
+async fn sdk_msi_apply_fixture(
+    server: &mut mockito::Server,
+    payload_name: &str,
+    manifest_bytes: &[u8],
+    stored_bytes: &[u8],
+) -> SdkMsiApplyFixture {
+    let digest = compute_hash(manifest_bytes);
+    let manifest = manifest_body(
+        payload_name,
+        &format!("{}/payload", server.url()),
+        &digest,
+        manifest_bytes.len() as u64,
+        true,
+    );
+    let selector = serve_manifests(server, &manifest).await;
+
+    let cache = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    let plan = create_install_plan(&sdk_plan_options(&selector, cache.path(), &target))
+        .await
+        .unwrap();
+    let payload_path = sdk_payload_path(&target, payload_name);
+    std::fs::create_dir_all(payload_path.parent().unwrap()).unwrap();
+    std::fs::write(&payload_path, stored_bytes).unwrap();
+
+    SdkMsiApplyFixture {
+        _cache: cache,
+        _root: root,
+        target,
+        plan,
+        payload_path,
+        digest,
+    }
+}
+
+fn read_installed_manifest(target: &Path) -> InstalledManifest {
+    let dir = target.join(".msvc-kit").join("installed-manifests");
+    let path = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .expect("an installed manifest is written by commit");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn read_ownership(target: &Path) -> serde_json::Value {
+    let path = target.join(".msvc-kit").join("ownership.json");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
 /// A normal apply through the shared CLI boundary installs the verified
@@ -427,4 +565,250 @@ async fn cli_apply_rejects_msi_without_official_digest_at_extraction() {
         "unexpected error: {error}"
     );
     assert!(!target.join(PAYLOAD_ENTRY).exists());
+}
+
+/// An SDK MSI with a matching official digest must reach the MSI extraction
+/// boundary and its staged output must be committed into the install root.
+///
+/// The existing `cli_apply_sdk_with_matching_digest_installs` uses a CAB
+/// payload, which `classify_sdk_payload_for_extraction` classifies as
+/// `KeepSourceMedia`: it never enters extraction, so it cannot prove the MSI
+/// staging route. This test pins a real SDK MSI payload (`.msi`, non-optional
+/// filename), so the only way the controlled runner can be invoked is through
+/// the digest-aware transaction staging path.
+#[tokio::test]
+async fn cli_apply_sdk_msi_with_matching_digest_stages_and_commits() {
+    let (invocations, _hook) = record_msi_extraction();
+    let mut server = mockito::Server::new_async().await;
+    let bytes: &[u8] = b"controlled SDK MSI fixture bytes";
+    let fixture = sdk_msi_apply_fixture(&mut server, SDK_MSI_NAME, bytes, bytes).await;
+
+    // The generated plan pins the MSI with exactly the official digest.
+    let planned = fixture
+        .plan
+        .resolved
+        .payloads
+        .iter()
+        .find(|payload| payload.file_name == SDK_MSI_NAME)
+        .expect("SDK MSI is pinned by the plan");
+    assert_eq!(planned.component, "sdk");
+    assert_eq!(planned.kind, "msi");
+    assert_eq!(planned.sha256.as_deref(), Some(fixture.digest.as_str()));
+
+    let digests = HashMap::from([(fixture.payload_path.clone(), fixture.digest.clone())]);
+    let mut info = sdk_install_info(&fixture.target, vec![fixture.payload_path.clone()]);
+
+    apply_download_with_plan(
+        "sdk",
+        &mut info,
+        &digests,
+        &fixture.plan,
+        PruningProfile::Full,
+    )
+    .await
+    .unwrap();
+
+    let recorded = invocations.lock().unwrap().clone();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "the SDK MSI must reach the MSI extraction boundary exactly once"
+    );
+    let invocation = &recorded[0];
+    assert_eq!(invocation.msi_path, fixture.payload_path);
+    assert!(
+        !invocation.target_dir.as_os_str().is_empty(),
+        "the MSI runner must receive an extraction directory"
+    );
+    assert_eq!(
+        invocation.expected_sha256.as_deref(),
+        Some(fixture.digest.as_str()),
+        "the runner must receive the official digest from the plan"
+    );
+    assert_eq!(
+        invocation.actual_sha256, fixture.digest,
+        "the bytes at the MSI boundary must be the verified official payload"
+    );
+
+    // The staged output is committed into the installation root.
+    let committed = fixture.target.join(SDK_MSI_ENTRY);
+    assert!(
+        committed.is_file(),
+        "staged SDK MSI output must be committed at {}",
+        committed.display()
+    );
+    assert_eq!(std::fs::read(&committed).unwrap(), SDK_MSI_OUTPUT);
+
+    // The installed manifest describes the committed file and its source MSI.
+    let manifest = read_installed_manifest(&fixture.target);
+    assert_eq!(manifest.schema, INSTALLED_MANIFEST_SCHEMA);
+    let selection = manifest
+        .selection
+        .as_ref()
+        .expect("SDK manifest carries its selection");
+    assert_eq!(selection.component, "sdk");
+    assert_eq!(selection.version, "10.0.26100.0");
+    let entry = manifest
+        .files
+        .iter()
+        .find(|file| file.path == SDK_MSI_ENTRY)
+        .expect("the committed MSI output is recorded in the installed manifest");
+    assert_eq!(entry.sha256, compute_hash(SDK_MSI_OUTPUT));
+    assert_eq!(entry.size, SDK_MSI_OUTPUT.len() as u64);
+    assert_eq!(manifest.payloads.len(), 1);
+    assert_eq!(manifest.payloads[0].file_name, SDK_MSI_NAME);
+    assert_eq!(manifest.payloads[0].sha256, fixture.digest);
+
+    // Ownership metadata names the same install and digest.
+    let ownership = read_ownership(&fixture.target);
+    assert_eq!(ownership["schema"], "msvc-kit.ownership.v2");
+    let key = SDK_MSI_ENTRY.to_lowercase();
+    let owned = ownership["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == key.as_str())
+        .expect("the committed MSI output is owned by the install");
+    assert_eq!(owned["sha256"], compute_hash(SDK_MSI_OUTPUT));
+    assert!(
+        owned["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|claim| claim["install_id"] == manifest.install_id),
+        "ownership must carry the transaction's install id"
+    );
+}
+
+/// A missing digest-map entry for an SDK MSI must fail closed before the MSI
+/// extraction boundary, even when the bytes themselves match the plan.
+#[tokio::test]
+async fn cli_apply_sdk_msi_with_missing_digest_map_entry_is_rejected_before_runner() {
+    let (invocations, _hook) = record_msi_extraction();
+    let mut server = mockito::Server::new_async().await;
+    let bytes: &[u8] = b"controlled SDK MSI fixture bytes";
+    let fixture = sdk_msi_apply_fixture(&mut server, SDK_MSI_NAME, bytes, bytes).await;
+    let mut info = sdk_install_info(&fixture.target, vec![fixture.payload_path.clone()]);
+
+    let error = apply_download_with_plan(
+        "sdk",
+        &mut info,
+        &HashMap::new(),
+        &fixture.plan,
+        PruningProfile::Full,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("official downloader digest"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        invocations.lock().unwrap().is_empty(),
+        "the MSI runner must not run when the digest map has no entry"
+    );
+    assert!(!fixture.target.join(SDK_MSI_ENTRY).exists());
+}
+
+/// A downloader digest that disagrees with the plan must be rejected before
+/// the MSI extraction boundary.
+#[tokio::test]
+async fn cli_apply_sdk_msi_with_downloader_digest_disagreeing_with_plan_is_rejected_before_runner()
+{
+    let (invocations, _hook) = record_msi_extraction();
+    let mut server = mockito::Server::new_async().await;
+    let bytes: &[u8] = b"controlled SDK MSI fixture bytes";
+    let fixture = sdk_msi_apply_fixture(&mut server, SDK_MSI_NAME, bytes, bytes).await;
+    let digests = HashMap::from([(fixture.payload_path.clone(), "a".repeat(64))]);
+    let mut info = sdk_install_info(&fixture.target, vec![fixture.payload_path.clone()]);
+
+    let error = apply_download_with_plan(
+        "sdk",
+        &mut info,
+        &digests,
+        &fixture.plan,
+        PruningProfile::Full,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("disagrees with plan digest"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        invocations.lock().unwrap().is_empty(),
+        "the MSI runner must not run when the downloader digest disagrees with the plan"
+    );
+    assert!(!fixture.target.join(SDK_MSI_ENTRY).exists());
+}
+
+/// Bytes that disagree with the plan must be rejected before extraction or
+/// any installation mutation.
+#[tokio::test]
+async fn cli_apply_sdk_msi_with_bytes_disagreeing_with_plan_is_rejected_before_extraction() {
+    let (invocations, _hook) = record_msi_extraction();
+    let mut server = mockito::Server::new_async().await;
+    let manifest_bytes: &[u8] = b"controlled SDK MSI fixture bytes";
+    let fixture =
+        sdk_msi_apply_fixture(&mut server, SDK_MSI_NAME, manifest_bytes, b"tampered bytes").await;
+    let digests = HashMap::from([(fixture.payload_path.clone(), fixture.digest.clone())]);
+    let mut info = sdk_install_info(&fixture.target, vec![fixture.payload_path.clone()]);
+
+    let error = apply_download_with_plan(
+        "sdk",
+        &mut info,
+        &digests,
+        &fixture.plan,
+        PruningProfile::Full,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, MsvcKitError::HashMismatch { .. }),
+        "expected a hash mismatch, got: {error}"
+    );
+    assert!(
+        invocations.lock().unwrap().is_empty(),
+        "the MSI runner must not run for a payload that fails digest verification"
+    );
+    assert!(!fixture.target.join(SDK_MSI_ENTRY).exists());
+    assert!(
+        !fixture
+            .target
+            .join(".msvc-kit")
+            .join("installed-manifests")
+            .exists(),
+        "a rejected payload must not leave a committed manifest"
+    );
+}
+
+/// Optional SDK MSIs keep following the existing skip policy: they are not
+/// extracted and the MSI runner is never invoked.
+#[tokio::test]
+async fn cli_apply_optional_sdk_msi_follows_skip_policy() {
+    let (invocations, _hook) = record_msi_extraction();
+    let mut server = mockito::Server::new_async().await;
+    let bytes: &[u8] = b"optional SDK MSI fixture bytes";
+    let fixture = sdk_msi_apply_fixture(&mut server, OPTIONAL_SDK_MSI_NAME, bytes, bytes).await;
+    let digests = HashMap::from([(fixture.payload_path.clone(), fixture.digest.clone())]);
+    let mut info = sdk_install_info(&fixture.target, vec![fixture.payload_path.clone()]);
+
+    apply_download_with_plan(
+        "sdk",
+        &mut info,
+        &digests,
+        &fixture.plan,
+        PruningProfile::Full,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        invocations.lock().unwrap().is_empty(),
+        "an optional SDK MSI must never reach the MSI runner"
+    );
+    assert!(
+        !fixture.target.join(SDK_MSI_ENTRY).exists(),
+        "an optional SDK MSI must not be extracted"
+    );
 }

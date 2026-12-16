@@ -1255,8 +1255,13 @@ impl Transaction {
                 // with the generic 1603 (Error 1304 in its verbose log).
                 // Extract into a short temp workspace, then import the tree
                 // into staging through the secure root.
-                super::msi_stage::extract_msi_into_secure(&self.secure, &package_relative, payload)
-                    .await?;
+                super::msi_stage::extract_msi_into_secure(
+                    &self.secure,
+                    &package_relative,
+                    payload,
+                    expected_sha256.as_deref(),
+                )
+                .await?;
                 extracted_any = true;
                 continue;
             }
@@ -1264,6 +1269,7 @@ impl Transaction {
                 &package_anchor,
                 &payload.clone(),
                 super::inner_progress_enabled(),
+                expected_sha256.as_deref(),
             )
             .await?;
             extracted_any = true;

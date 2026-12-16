@@ -156,6 +156,7 @@ async fn extract_package_secure(
     anchor: &SecureRoot,
     file: &Path,
     show_progress: bool,
+    expected_sha256: Option<&str>,
 ) -> Result<()> {
     let extension = file
         .extension()
@@ -166,7 +167,15 @@ async fn extract_package_secure(
     match extension.as_str() {
         "vsix" | "zip" => extractor::extract_vsix_sync_into(anchor, file, show_progress),
         "cab" => extractor::extract_cab_sync_into(anchor, file, show_progress),
-        "msi" => extract_msi_with_progress(file, anchor.path(), show_progress).await,
+        "msi" => {
+            extractor::extract_msi_with_progress_and_digest(
+                file,
+                anchor.path(),
+                show_progress,
+                expected_sha256,
+            )
+            .await
+        }
         _ => {
             tracing::warn!("Unknown file type: {:?}, skipping extraction", file);
             Ok(())

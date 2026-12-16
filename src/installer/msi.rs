@@ -153,6 +153,61 @@ pub(crate) fn first_installer_failure_line(log_path: &Path) -> Option<String> {
         .filter(|line| !line.is_empty())
 }
 
+/// Test-only hook for the MSI extraction boundary reached by transaction
+/// staging (the CLI `plan apply` path).
+///
+/// The production staging path extracts MSI payloads through
+/// [`super::msi_stage::extract_msi_into_secure`] and
+/// [`super::extractor::extract_msi_with_progress`], which invoke the Windows
+/// Installer directly. [`MsiProcessRunner`] only wraps the `msiexec` argv of
+/// the standalone [`MsiexecBackend`] and is not reachable from that boundary,
+/// so integration tests that must not launch the real installer service can
+/// install this hook instead.
+///
+/// The hook receives the payload path, the extraction target directory, and
+/// the official SHA256 the transaction verified before extraction. It is
+/// thread-local: a test installs it on its own thread (the default
+/// single-threaded `#[tokio::test]` runtime keeps the Apply future on that
+/// thread) and [`MsiExtractionHookGuard`] clears it afterwards. Production
+/// never installs a hook, so the extraction path is unchanged.
+#[doc(hidden)]
+pub type MsiExtractionHook =
+    std::sync::Arc<dyn Fn(&Path, &Path, Option<&str>) -> Result<()> + Send + Sync>;
+
+std::thread_local! {
+    static MSI_EXTRACTION_HOOK: std::cell::RefCell<Option<MsiExtractionHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the real MSI extraction path when dropped.
+#[doc(hidden)]
+#[must_use = "the hook stays installed until the guard is dropped"]
+pub struct MsiExtractionHookGuard {
+    _private: (),
+}
+
+impl Drop for MsiExtractionHookGuard {
+    fn drop(&mut self) {
+        MSI_EXTRACTION_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+/// Install a test hook at the MSI extraction boundary for the current thread.
+#[doc(hidden)]
+pub fn set_msi_extraction_hook(hook: MsiExtractionHook) -> MsiExtractionHookGuard {
+    MSI_EXTRACTION_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(hook);
+    });
+    MsiExtractionHookGuard { _private: () }
+}
+
+/// The hook installed on the current thread, if any.
+pub(crate) fn msi_extraction_hook() -> Option<MsiExtractionHook> {
+    MSI_EXTRACTION_HOOK.with(|slot| slot.borrow().clone())
+}
+
 /// The production runner: real processes, fixed 2-second retry delay.
 #[derive(Debug, Default)]
 pub struct SystemRunner;

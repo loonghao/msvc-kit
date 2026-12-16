@@ -111,6 +111,12 @@ fn create_workspace() -> Result<Workspace> {
 /// Extract one MSI payload into a short temp workspace, then import the tree
 /// into `destination` (relative to `secure`'s root) through the secure layer.
 ///
+/// `expected_sha256` is the official digest the transaction verified before
+/// staging; it is forwarded to the test-only extraction hook so an
+/// integration test can prove which digest reached the installer boundary.
+/// Production extraction does not re-check it here (the transaction hashed
+/// the payload immediately before this call).
+///
 /// Windows only: on other platforms `msiexec` is not used and `PATH_MAX` does
 /// not impose the same 260-character ceiling.
 #[cfg(windows)]
@@ -118,12 +124,14 @@ pub(crate) async fn extract_msi_into_secure(
     secure: &SecureRoot,
     destination: &Path,
     msi: &Path,
+    expected_sha256: Option<&str>,
 ) -> Result<()> {
     let workspace = create_workspace()?;
-    super::extractor::extract_msi_with_progress(
+    super::extractor::extract_msi_with_progress_and_digest(
         msi,
         &workspace.path,
         super::extractor::inner_progress_enabled(),
+        expected_sha256,
     )
     .await?;
     import_extracted_tree(secure, destination, &workspace.path)

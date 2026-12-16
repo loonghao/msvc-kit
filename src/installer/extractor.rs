@@ -388,6 +388,24 @@ pub(crate) async fn extract_msi_with_progress(
     target_dir: &Path,
     show_progress: bool,
 ) -> Result<()> {
+    extract_msi_with_progress_and_digest(msi_path, target_dir, show_progress, None).await
+}
+
+/// [`extract_msi_with_progress`] plus the official digest the transaction
+/// verified before calling. The digest is forwarded to the test-only
+/// extraction hook (`msi::set_msi_extraction_hook`); the production backends
+/// do not need it because `stage_package` verified the payload bytes
+/// immediately before this call.
+pub(crate) async fn extract_msi_with_progress_and_digest(
+    msi_path: &Path,
+    target_dir: &Path,
+    show_progress: bool,
+    expected_sha256: Option<&str>,
+) -> Result<()> {
+    if let Some(hook) = super::msi::msi_extraction_hook() {
+        return hook(msi_path, target_dir, expected_sha256);
+    }
+
     let msi_path = msi_path.to_path_buf();
     let target_dir = target_dir.to_path_buf();
 
