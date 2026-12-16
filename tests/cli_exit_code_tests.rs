@@ -8,31 +8,20 @@
 use rstest::rstest;
 use std::process::Command;
 
-/// Helper function to get the path to the msvc-kit binary
-fn get_binary_path() -> std::path::PathBuf {
-    let mut path = std::env::current_exe()
-        .expect("Failed to get current executable path")
-        .parent()
-        .expect("Failed to get parent directory")
-        .to_path_buf();
-
-    // Navigate from target/{debug|release}/deps to target/{debug|release}
-    if path.ends_with("deps") {
-        path.pop();
-    }
-
-    path.push(if cfg!(windows) {
-        "msvc-kit.exe"
-    } else {
-        "msvc-kit"
-    });
-
-    path
+/// Path to the msvc-kit binary, provided by Cargo at compile time.
+///
+/// `env!("CARGO_BIN_EXE_msvc-kit")` is resolved by Cargo to the exact built
+/// binary regardless of the target-dir layout. Deriving it from `current_exe()`
+/// is fragile: on some runners integration tests live under
+/// `target/<profile>/build/<pkg>/<hash>/out/` rather than `target/<profile>/deps/`,
+/// which made every CLI test fail with a NotFound error.
+fn binary_path() -> &'static str {
+    env!("CARGO_BIN_EXE_msvc-kit")
 }
 
 /// Helper function to run msvc-kit command and capture output
 fn run_command(args: &[&str]) -> std::io::Result<std::process::Output> {
-    Command::new(get_binary_path()).args(args).output()
+    Command::new(binary_path()).args(args).output()
 }
 
 const STUB_MSVC_VERSION: &str = "14.44.34823";
