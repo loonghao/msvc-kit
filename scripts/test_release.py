@@ -313,7 +313,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(action["omitBodyDuringUpdate"])
         self.assertTrue(action["omitNameDuringUpdate"])
         self.assertEqual(action["bodyFile"], "${{ runner.temp }}/release-notes.md")
-        self.assertEqual(action["artifacts"], "${{ runner.temp }}/artifacts/msvc-kit-x86_64-windows.exe")
+        self.assertEqual(
+            action["artifacts"],
+            "${{ runner.temp }}/artifacts/msvc-kit-x86_64-windows.exe\n"
+            "${{ runner.temp }}/artifacts/msvc-kit-x86_64-windows-debug-symbols.zip\n",
+        )
         download = next(s for s in steps if s.get("uses", "").startswith("actions/download-artifact@"))
         self.assertEqual(download["with"]["path"], "${{ runner.temp }}/artifacts/")
         self.assertNotIn("body", action)

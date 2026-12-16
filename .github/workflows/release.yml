@@ -179,18 +179,155 @@ jobs:
       - name: Build the clean, locked release tag
         env:
           RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || needs.check-tag.outputs.tag_name }}
+          # Windows MSVC-only Release profile overrides. Cargo reads profile
+          # settings from CARGO_PROFILE_<name>_<KEY> config environment variables
+          # with precedence over Cargo.toml; scripts/release.py passes this
+          # environment through to `vx cargo build --locked --release`. See
+          # https://doc.rust-lang.org/cargo/reference/config.html#environment-variables
+          # and https://doc.rust-lang.org/cargo/reference/profiles.html.
+          # strip="none" is Cargo's string form of `strip = false`.
+          CARGO_PROFILE_RELEASE_DEBUG: '2'
+          CARGO_PROFILE_RELEASE_STRIP: 'none'
+          CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: 'packed'
         run: python scripts/release.py build --tag "$env:RELEASE_TAG"
 
-      - name: Rename binary
+      - name: Verify complete EXE/PDB identity and PDB contents
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || needs.check-tag.outputs.tag_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'target/release/msvc-kit.exe'
+          if (-not (Test-Path $exe)) { throw "missing release EXE: $exe" }
+
+          # The verifier rejects path traversal and explicit filenames that
+          # differ from the RSDS-recorded basename; no assumed fallback.
+          # GITHUB_WORKSPACE is the real checkout root: a verified function /
+          # source-line mapping must belong to this project's src tree.
+          $PSNativeCommandUseErrorActionPreference = $false
+          python scripts/symbols_check.py --exe $exe `
+            --source-root "$env:GITHUB_WORKSPACE" `
+            --json "$env:RUNNER_TEMP/symbols-report.json"
+          $symbolsExit = $LASTEXITCODE
+          if ($symbolsExit -ne 0) {
+            throw "Detached PDB verification failed (symbols_check exit $symbolsExit); refusing to publish Release artifacts"
+          }
+          $report = Get-Content "$env:RUNNER_TEMP/symbols-report.json" -Raw -Encoding utf8 | ConvertFrom-Json
+          $pdb = $report.pdb
+          $pdbName = $report.expected_pdb_name
+          if (-not $pdb -or -not $pdbName) { throw 'PDB report is missing verified pdb/expected_pdb_name' }
+          if (-not (Test-Path $pdb)) { throw "missing Release PDB: $pdb (debug symbols were not generated)" }
+          if ((Get-Item $pdb).Length -le 0) { throw "Release PDB is empty: $pdb" }
+          if (-not $report.identity_match.complete_match) { throw 'incomplete EXE/PDB identity match' }
+          if ($report.module_count -le 0 -or $report.function_symbols -le 0 `
+              -or $report.verified_project_source_mappings -le 0) {
+            throw "mandatory PDB content checks did not verify real project symbols"
+          }
+
+          $tag = $env:RELEASE_TAG
+          if (-not $tag) { throw 'RELEASE_TAG is empty' }
+          $commit = git rev-parse HEAD
+          rustc -Vv | Out-File -FilePath "$env:RUNNER_TEMP/rustc-version.txt" -Encoding utf8
+
+      - name: Independently inspect PDB with LLVM
         shell: pwsh
         run: |
-          Copy-Item "target/release/msvc-kit.exe" "$env:RUNNER_TEMP/msvc-kit-x86_64-windows.exe"
+          $ErrorActionPreference = 'Stop'
+          $report = Get-Content "$env:RUNNER_TEMP/symbols-report.json" -Raw -Encoding utf8 | ConvertFrom-Json
+          $pdb = $report.pdb
+          # Independent PDB reader: llvm-pdbutil ships with the toolchain on
+          # windows-latest. It must enumerate modules, procedure symbols and
+          # source-line blocks from the same PDB the custom checker verified,
+          # and the verified project source must own a real line block -- not
+          # merely appear somewhere in the dump text.
+          $pdbutil = (Get-Command llvm-pdbutil -ErrorAction SilentlyContinue).Source
+          if (-not $pdbutil) {
+            $candidate = 'C:\Program Files\LLVM\bin\llvm-pdbutil.exe'
+            if (Test-Path $candidate) { $pdbutil = $candidate }
+          }
+          if (-not $pdbutil) { throw 'llvm-pdbutil is required for independent PDB verification' }
+          $dumpDir = Join-Path $env:RUNNER_TEMP 'llvm-pdb'
+          New-Item -ItemType Directory -Force -Path $dumpDir | Out-Null
+          & $pdbutil dump --summary --modules --symbols $pdb *> (Join-Path $dumpDir 'summary.txt')
+          if ($LASTEXITCODE -ne 0) { throw "llvm-pdbutil summary dump failed ($LASTEXITCODE)" }
+          & $pdbutil dump -l --files $pdb *> (Join-Path $dumpDir 'lines.txt')
+          if ($LASTEXITCODE -ne 0) { throw "llvm-pdbutil line dump failed ($LASTEXITCODE)" }
+          $summaryText = Get-Content (Join-Path $dumpDir 'summary.txt') -Raw -Encoding utf8
+          $lineArray = @(Get-Content (Join-Path $dumpDir 'lines.txt'))
+
+          $moduleCount = ([regex]::Matches($summaryText, '(?m)^\s*Mod \d+ \|')).Count
+          if ($moduleCount -lt 1) { throw 'llvm-pdbutil did not enumerate modules' }
+          # llvm-pdbutil prints procedures as "N | S_LPROC32 [size = ...] `...`".
+          $procCount = ([regex]::Matches($summaryText, 'S_[GL]PROC32')).Count
+          if ($procCount -lt 1) { throw 'llvm-pdbutil did not enumerate procedure symbols' }
+
+          # A line block starts "<SEG4>:<START8>-<END8>, line/addr entries = N".
+          # The filename is printed on the line immediately above its first
+          # block, so require the exact verified project path to be followed by
+          # a real block header. This binds the path to actual line records.
+          $blockHeader = [regex]'^\s*[0-9A-Fa-f]{4}:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{8}, line/(column/)?addr entries = \d+\s*$'
+          $projectPath = $report.diagnostic.sample_project_source_mappings[0].source
+          if (-not $projectPath) { throw 'symbols report has no verified project source mapping' }
+          $normalizedProject = $projectPath -replace '/', '\'
+          $fileLine = [regex]('^\s*' + [regex]::Escape($normalizedProject) + ' \((?:[A-Za-z0-9-]+: [0-9A-Fa-f]+|no checksum)\)\s*$')
+          $matched = $false
+          $blockCount = 0
+          for ($i = 0; $i -lt $lineArray.Count; $i++) {
+            if ($blockHeader.IsMatch($lineArray[$i])) { $blockCount++ }
+            if ($i + 1 -lt $lineArray.Count -and $fileLine.IsMatch($lineArray[$i]) -and $blockHeader.IsMatch($lineArray[$i + 1])) {
+              $matched = $true
+            }
+          }
+          if ($blockCount -lt 1) { throw 'llvm-pdbutil found no source-line blocks' }
+          if (-not $matched) {
+            throw "llvm-pdbutil Lines dump has no line block for the verified project source: $projectPath"
+          }
+          Write-Host "LLVM independently confirmed modules=$moduleCount procedure_symbols=$procCount line_blocks=$blockCount; project line block for $projectPath"
+
+      - name: Generate manifest and stage detached symbols
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || needs.check-tag.outputs.tag_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $report = Get-Content "$env:RUNNER_TEMP/symbols-report.json" -Raw -Encoding utf8 | ConvertFrom-Json
+          $pdb = $report.pdb
+          $pdbName = $report.expected_pdb_name
+          $tag = $env:RELEASE_TAG
+          if (-not $tag) { throw 'RELEASE_TAG is empty' }
+          $commit = git rev-parse HEAD
+          $exe = 'target/release/msvc-kit.exe'
+
+          $stage = Join-Path $env:RUNNER_TEMP 'symbols'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $exe "$env:RUNNER_TEMP/msvc-kit-x86_64-windows.exe"
+          Copy-Item $pdb (Join-Path $stage $pdbName)
+          Copy-Item 'scripts/symbols_README.md' (Join-Path $stage 'README.md')
+          python scripts/symbols_manifest.py `
+            --exe "$env:RUNNER_TEMP/msvc-kit-x86_64-windows.exe" `
+            --pdb (Join-Path $stage $pdbName) `
+            --tag $tag --sha $commit --target x86_64-pc-windows-msvc `
+            --rustc "$env:RUNNER_TEMP/rustc-version.txt" `
+            --output (Join-Path $stage 'SYMBOLS-MANIFEST.json')
+          $manifestExit = $LASTEXITCODE
+          if ($manifestExit -ne 0) {
+            throw "Symbol manifest generation failed (symbols_manifest exit $manifestExit); refusing to publish Release artifacts"
+          }
+          Compress-Archive -Path (Join-Path $stage '*') `
+            -DestinationPath "$env:RUNNER_TEMP/msvc-kit-x86_64-windows-debug-symbols.zip"
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v7
         with:
           name: msvc-kit-x86_64-windows
           path: ${{ runner.temp }}/msvc-kit-x86_64-windows.exe
+          if-no-files-found: error
+
+      - name: Upload debug symbols artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: msvc-kit-x86_64-windows-debug-symbols
+          path: ${{ runner.temp }}/msvc-kit-x86_64-windows-debug-symbols.zip
           if-no-files-found: error
 
   # Create GitHub Release with binary artifact
@@ -242,8 +379,16 @@ jobs:
           name: msvc-kit-x86_64-windows
           path: ${{ runner.temp }}/artifacts/
 
-      - name: Check release asset
-        run: test -s "$RUNNER_TEMP/artifacts/msvc-kit-x86_64-windows.exe"
+      - name: Download debug symbols
+        uses: actions/download-artifact@v8
+        with:
+          name: msvc-kit-x86_64-windows-debug-symbols
+          path: ${{ runner.temp }}/artifacts/
+
+      - name: Check release assets
+        run: |
+          test -s "$RUNNER_TEMP/artifacts/msvc-kit-x86_64-windows.exe"
+          test -s "$RUNNER_TEMP/artifacts/msvc-kit-x86_64-windows-debug-symbols.zip"
 
       - name: Read the committed release notes
         env:
@@ -261,7 +406,9 @@ jobs:
           # Manual tags use the matching committed CHANGELOG section above.
           omitBodyDuringUpdate: true
           omitNameDuringUpdate: true
-          artifacts: ${{ runner.temp }}/artifacts/msvc-kit-x86_64-windows.exe
+          artifacts: |
+            ${{ runner.temp }}/artifacts/msvc-kit-x86_64-windows.exe
+            ${{ runner.temp }}/artifacts/msvc-kit-x86_64-windows-debug-symbols.zip
 
           draft: false
           prerelease: false
