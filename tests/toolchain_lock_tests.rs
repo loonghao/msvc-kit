@@ -207,7 +207,7 @@ fn lock_accepts_two_segment_msvc_version_with_matching_identity() {
     assert_eq!(restored.msvc_version, "14.53");
     assert_eq!(restored.sdk_version, "10.0.28000.0");
 
-    for invalid in ["14", "14.53.", "14.53.1.2", "14.53.x"] {
+    for invalid in ["14", "14.0", "14.53.", "14.53.1.2", "14.53.x"] {
         let bad = ToolchainLock {
             msvc_version: invalid.into(),
             fingerprint: toolchain_fingerprint(

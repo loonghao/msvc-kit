@@ -114,6 +114,13 @@ impl ToolchainLock {
         sdk_dir: Option<&Path>,
     ) -> Result<Self> {
         let environment = crate::toolchain::resolve_toolchain_with_sdk_root(request, sdk_dir)?;
+        // VS2015 legacy layouts report the unverified family version "14.0", not an exact toolset version.
+        if crate::toolchain::layout::is_legacy_vc(&environment.vc_tools_install_dir) {
+            return Err(MsvcKitError::Config(format!(
+                "Lock requires an exact numeric version: {}",
+                environment.vc_tools_version
+            )));
+        }
         let mut receipts = Vec::new();
         for (component, version) in [
             ("msvc", &environment.vc_tools_version),
@@ -244,6 +251,13 @@ impl ToolchainLock {
         };
         // VS 2026 (v18) packages can extract under a two-segment toolset directory (e.g. 14.53)
         // in addition to the traditional three-segment layout (e.g. 14.44.35207).
+        // Reject VS2015's unverified family version "14.0" even when validating a standalone lock.
+        if self.msvc_version == "14.0" {
+            return Err(MsvcKitError::Config(format!(
+                "Lock requires an exact numeric version: {}",
+                self.msvc_version
+            )));
+        }
         for (version, allowed_parts) in [
             (&self.msvc_version, &[2usize, 3][..]),
             (&self.sdk_version, &[4usize][..]),
