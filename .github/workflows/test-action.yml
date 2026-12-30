@@ -30,9 +30,9 @@ jobs:
           - {arch: x64, components: sdk}
     steps:
       - uses: actions/checkout@v7
-      - uses: loonghao/vx@v0.9.37
+      - uses: vx-org/vx@v0.9.42
         with:
-          version: '0.9.37'
+          version: '0.9.42'
           cache: false
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: ilammy/msvc-dev-cmd@v1

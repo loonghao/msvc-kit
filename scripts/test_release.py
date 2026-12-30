@@ -296,7 +296,7 @@ class WorkflowTests(unittest.TestCase):
             steps = jobs[name]["steps"]
             checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout@"))
             self.assertIn("needs.release-please.outputs.tag_name || needs.check-tag.outputs.tag_name", checkout["with"]["ref"])
-            setup = next(s for s in steps if s.get("uses", "").startswith("loonghao/vx@"))
+            setup = next(s for s in steps if s.get("uses", "").startswith("vx-org/vx@"))
             self.assertEqual(setup["with"]["setup"], "false")
             self.assertEqual(setup["with"]["tools"], "")
             self.assertFalse(setup["with"]["cache"])
