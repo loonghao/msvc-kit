@@ -184,6 +184,44 @@ fn lock_rejects_prefix_versions_and_tampered_identity() {
     assert!(lock.save(&temp.path().join("lock.json")).is_err());
 }
 
+#[test]
+fn lock_accepts_two_segment_msvc_version_with_matching_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("lock.json");
+    let lock = ToolchainLock {
+        schema: ToolchainLock::SCHEMA.into(),
+        msvc_version: "14.53".into(),
+        sdk_version: "10.0.28000.0".into(),
+        arch: Architecture::X64,
+        host_arch: Architecture::X64,
+        fingerprint: toolchain_fingerprint(
+            Some("14.53"),
+            Some("10.0.28000.0"),
+            Architecture::X64,
+            Architecture::X64,
+        ),
+        receipts: vec![],
+    };
+    lock.save(&path).unwrap();
+    let restored = ToolchainLock::load(&path).unwrap();
+    assert_eq!(restored.msvc_version, "14.53");
+    assert_eq!(restored.sdk_version, "10.0.28000.0");
+
+    for invalid in ["14", "14.0", "14.53.", "14.53.1.2", "14.53.x"] {
+        let bad = ToolchainLock {
+            msvc_version: invalid.into(),
+            fingerprint: toolchain_fingerprint(
+                Some(invalid),
+                Some("10.0.28000.0"),
+                Architecture::X64,
+                Architecture::X64,
+            ),
+            ..lock.clone()
+        };
+        assert!(bad.save(&path).is_err(), "expected {invalid} to fail");
+    }
+}
+
 #[tokio::test]
 async fn locked_sources_reject_modified_bytes_and_source_urls_before_extraction() {
     let temp = tempfile::tempdir().unwrap();

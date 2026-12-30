@@ -102,9 +102,9 @@ jobs:
           python-version: '3.12'
 
       - name: Setup vx
-        uses: loonghao/vx@v0.9.37
+        uses: vx-org/vx@v0.9.42
         with:
-          version: '0.9.37'
+          version: '0.9.42'
           # Install vx only. Project setup/execution is isolated by release.py.
           setup: 'false'
           tools: ''
@@ -151,9 +151,9 @@ jobs:
           python-version: '3.12'
 
       - name: Setup vx
-        uses: loonghao/vx@v0.9.37
+        uses: vx-org/vx@v0.9.42
         with:
-          version: '0.9.37'
+          version: '0.9.42'
           # Install vx only. Project setup/execution is isolated by release.py.
           setup: 'false'
           tools: ''

@@ -114,6 +114,13 @@ impl ToolchainLock {
         sdk_dir: Option<&Path>,
     ) -> Result<Self> {
         let environment = crate::toolchain::resolve_toolchain_with_sdk_root(request, sdk_dir)?;
+        // VS2015 legacy layouts report the unverified family version "14.0", not an exact toolset version.
+        if crate::toolchain::layout::is_legacy_vc(&environment.vc_tools_install_dir) {
+            return Err(MsvcKitError::Config(format!(
+                "Lock requires an exact numeric version: {}",
+                environment.vc_tools_version
+            )));
+        }
         let mut receipts = Vec::new();
         for (component, version) in [
             ("msvc", &environment.vc_tools_version),
@@ -232,12 +239,30 @@ impl ToolchainLock {
                 self.schema
             )));
         }
-        for (version, count) in [(&self.msvc_version, 3), (&self.sdk_version, 4)] {
-            if version.split('.').count() != count
-                || version
-                    .split('.')
-                    .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
-            {
+        let is_numeric_version = |version: &str, allowed_parts: &[usize]| {
+            let mut count = 0usize;
+            for part in version.split('.') {
+                if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return false;
+                }
+                count += 1;
+            }
+            allowed_parts.contains(&count)
+        };
+        // VS 2026 (v18) packages can extract under a two-segment toolset directory (e.g. 14.53)
+        // in addition to the traditional three-segment layout (e.g. 14.44.35207).
+        // Reject VS2015's unverified family version "14.0" even when validating a standalone lock.
+        if self.msvc_version == "14.0" {
+            return Err(MsvcKitError::Config(format!(
+                "Lock requires an exact numeric version: {}",
+                self.msvc_version
+            )));
+        }
+        for (version, allowed_parts) in [
+            (&self.msvc_version, &[2usize, 3][..]),
+            (&self.sdk_version, &[4usize][..]),
+        ] {
+            if !is_numeric_version(version, allowed_parts) {
                 return Err(MsvcKitError::Config(format!(
                     "Lock requires an exact numeric version: {version}"
                 )));
