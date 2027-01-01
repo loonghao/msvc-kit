@@ -779,6 +779,12 @@ fn reads_payload_get(
     let mut chunk = [0u8; 512];
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
+        // Recorded boundary, not an oversight: with less than `min_read` left in
+        // the window this connection is dropped uncounted instead of being given
+        // a token read, because the window must not outlive its own deadline and
+        // a timeout under a millisecond rounds down to the zero that means "block
+        // forever" on Linux. Only a request landing in the last 20 ms of the
+        // window can slip through this, and the window itself still ends on time.
         if remaining < min_read {
             return false;
         }
@@ -967,8 +973,9 @@ async fn a_corrupted_first_transfer_is_refetched_and_succeeds() {
     );
     // Joining first is what makes the count readable: the server thread, and
     // with it every increment, is finished. Fewer than two means the corrupted
-    // body was reused; more means redundant requests, which the grace window
-    // counted rather than refused.
+    // body was reused; more means redundant HTTP requests, each one counted only
+    // after the grace window had read its complete request head and answered it
+    // with an error status.
     assert_eq!(
         requests.load(Ordering::SeqCst),
         2,
