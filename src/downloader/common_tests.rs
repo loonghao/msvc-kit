@@ -706,6 +706,123 @@ async fn download_options_builder_sets_cache_manager() {
     assert_eq!(cm.cache_dir(), temp_dir.path());
 }
 
+/// Index of the `\r\n\r\n` that terminates an HTTP request head, if one is there.
+fn http_head_end(head: &[u8]) -> Option<usize> {
+    const TERMINATOR: &[u8] = b"\r\n\r\n";
+    head.windows(TERMINATOR.len())
+        .position(|window| window == TERMINATOR)
+}
+
+/// The request line of a head whose terminator starts at `head_end`: everything
+/// before its first CRLF, or the whole prefix when that terminator is the first.
+fn request_line(head: &[u8], head_end: usize) -> &[u8] {
+    const CRLF: &[u8] = b"\r\n";
+    let line_end = head[..head_end]
+        .windows(CRLF.len())
+        .position(|window| window == CRLF)
+        .unwrap_or(head_end);
+    &head[..line_end]
+}
+
+/// Shape check for a request line: `GET /payload HTTP/1.x`, which is all this
+/// test's own client can send to its loopback server.
+fn is_payload_get(line: &[u8]) -> bool {
+    const METHOD: &[u8] = b"GET";
+    const TARGET: &[u8] = b"/payload";
+    const VERSION: &[u8] = b"HTTP/1.";
+    let mut fields = line.split(|byte| *byte == b' ');
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some(method), Some(target), Some(version)) => {
+            method == METHOD && target.starts_with(TARGET) && version.starts_with(VERSION)
+        }
+        _ => false,
+    }
+}
+
+/// Reads one HTTP request head from a grace-window connection and reports
+/// whether it was the extra `GET /payload` this test counts.
+///
+/// A successful `accept()` only proves the TCP handshake: the peer may connect
+/// and never send a byte, or hang up immediately. Counting on that evidence
+/// would let a request-less connection inflate the request count, so the count
+/// waits for the request itself. Anything short of a complete, recognised
+/// request head returns false and leaves the counter alone: no data, an early
+/// close, an expired read budget, or a head this server does not parse.
+///
+/// `budget` caps a single read and `deadline` caps the connection, so a client
+/// that connects and stays silent cannot park the server thread. No read is ever
+/// armed with a zero timeout, which on Linux would mean "block forever".
+fn reads_payload_get(
+    socket: &mut std::net::TcpStream,
+    budget: std::time::Duration,
+    deadline: std::time::Instant,
+) -> bool {
+    use std::io::{ErrorKind, Read};
+    use std::time::Instant;
+
+    // A head is only worth waiting for while the grace window still has real
+    // time in it, and sub-millisecond values round down to the zero timeout this
+    // function must never request.
+    let min_read = std::time::Duration::from_millis(20);
+    // The client's own GET head is a few hundred bytes; anything larger is
+    // either not this request or is dribbling bytes to own the window.
+    const MAX_HEAD: usize = 16 * 1024;
+
+    // A socket accepted from a non-blocking listener inherits non-blocking mode
+    // on macOS/BSD but not on Linux or Windows, and a non-blocking socket ignores
+    // SO_RCVTIMEO, so block first and only then arm timeouts.
+    socket
+        .set_nonblocking(false)
+        .expect("grace server could not switch the accepted socket to blocking mode");
+
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < min_read {
+            return false;
+        }
+        socket
+            .set_read_timeout(Some(std::cmp::min(budget, remaining)))
+            .expect("grace server could not arm the socket read timeout");
+        match socket.read(&mut chunk) {
+            // Closed cleanly before sending anything.
+            Ok(0) => return false,
+            Ok(read) => {
+                head.extend_from_slice(&chunk[..read]);
+                if head.len() > MAX_HEAD {
+                    return false;
+                }
+                if let Some(head_end) = http_head_end(&head) {
+                    return is_payload_get(request_line(&head, head_end));
+                }
+            }
+            // An expired SO_RCVTIMEO surfaces as WouldBlock on Linux and macOS
+            // and as TimedOut on Windows; either way the peer sent nothing more
+            // inside its budget, which is not a request to count.
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return false;
+            }
+            // A signal-interrupted read can be retried within the same budget.
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            // The client hanging up mid-request is a connection without a
+            // countable request, not a server fault.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::NotConnected,
+                ) =>
+            {
+                return false;
+            }
+            Err(error) => panic!("grace server read failed: {error}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_corrupted_first_transfer_is_refetched_and_succeeds() {
     use std::io::{Read, Write};
@@ -807,14 +924,24 @@ async fn a_corrupted_first_transfer_is_refetched_and_succeeds() {
         // Without it a third request would vanish into a refused connection and
         // the count below could not observe it.
         let grace_deadline = Instant::now() + Duration::from_secs(2);
+        // Per-read cap inside the window: far longer than a loopback GET needs to
+        // arrive, short enough that one stalled connection cannot own the window.
+        let grace_read_budget = Duration::from_millis(200);
         while Instant::now() < grace_deadline {
             match listener.accept() {
                 Ok((mut socket, _)) => {
-                    requests_for_worker.fetch_add(1, Ordering::SeqCst);
-                    // Best effort: the count already recorded the extra request,
-                    // and this short reply cannot fill a socket buffer.
-                    let _ = socket.set_nonblocking(false);
-                    let _ = socket.write_all(REFUSED.as_bytes());
+                    // A finished handshake is not a request: only a complete,
+                    // recognised `GET /payload` counts, and the refusal goes out
+                    // only after that. A connection that stalls, sends a partial
+                    // head, or closes immediately is dropped uncounted, so it
+                    // cannot lift the count above the scripted pair on its own.
+                    if reads_payload_get(&mut socket, grace_read_budget, grace_deadline) {
+                        requests_for_worker.fetch_add(1, Ordering::SeqCst);
+                        // Best effort: the count already recorded the extra
+                        // request, this short reply cannot fill a socket buffer,
+                        // and the client may already be gone.
+                        let _ = socket.write_all(REFUSED.as_bytes());
+                    }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(10));
