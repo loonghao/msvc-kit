@@ -744,15 +744,23 @@ fn is_payload_get(line: &[u8]) -> bool {
     }
 }
 
-/// Reads one HTTP request head from a grace-window connection and reports
-/// whether it was the extra `GET /payload` this test counts.
+/// Reads one HTTP request head from an accepted connection and reports whether it
+/// carries the exact request line this test counts -- `GET /payload HTTP/1.0` or
+/// `HTTP/1.1`, terminated by `\r\n\r\n`. Both halves of the in-test server (the
+/// scripted serving loop and the grace window) ask it, which is what makes them agree
+/// on what a request is.
 ///
 /// A successful `accept()` only proves the TCP handshake: the peer may connect
 /// and never send a byte, or hang up immediately. Counting on that evidence would
 /// let a request-less connection inflate the request count, so the count waits for
-/// the request itself. Anything short of a complete, recognised request head
+/// the request itself. Anything short of a complete head with that request line
 /// returns false and leaves the counter alone: no data, an early close, an expired
-/// read budget, or a head this server does not parse.
+/// read budget, or a request line this server does not recognise.
+///
+/// The check is narrow on the request line and deliberately shallow on the rest:
+/// fields after it are only scanned for the terminator, never parsed. This identifies
+/// the one GET this test's own client can send; it is not an HTTP/1.x conformance
+/// check, and a head with malformed header fields would still match.
 ///
 /// `deadline` is the connection's read cutoff, taken when the connection was
 /// accepted (not when this function happens to start) so the budget measures the
@@ -853,24 +861,30 @@ const REFUSED: &str =
     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 /// The refetch test's scripted serving loop: hand out `bodies` in order, one per
-/// connection that delivered a complete, recognised `GET /payload` request head.
+/// connection that delivered a complete request head carrying the exact expected
+/// request line -- `GET /payload HTTP/1.0` or `HTTP/1.1`.
 ///
 /// This is the same evidence the grace window uses, so both halves of the in-test
 /// server count requests rather than connections or bytes. A connection that sends
 /// nothing, closes early, stops short of the head terminator, or asks for something
 /// else is ignored: it does not raise `counter`, does not advance `served`, does not
-/// consume a scripted body, and gets no response. `bodies[served]` is only read
-/// after a recognised head, so an invalid connection cannot shift the responses the
+/// consume a scripted body, and gets no response. `bodies[served]` is only read after
+/// a recognised head, so an unrecognised connection cannot shift the responses the
 /// real requests receive.
 ///
-/// Time bounds stay two-layered as before. `first_request` covers the cold start
-/// (tempdir, index DB, download lock) and `between_requests` restarts only once a
-/// response was served, so ignoring a connection never buys the loop more time.
-/// Each accepted connection is additionally capped at `read_cap` *and* at whatever
-/// is left of the current stage deadline: `reads_payload_get` spends that budget on
-/// the connection rather than on each read, and starts no read once it is gone.
-/// Both are logical bounds -- see `reads_payload_get` on what a socket timeout can
-/// and cannot promise.
+/// Two time bounds, each checked at one granularity. The stage deadline
+/// (`first_request`, then `between_requests` after a served response) is asserted on
+/// every pass of the loop, so a stream of request-less connections cannot postpone it,
+/// and it only restarts once a response was served -- ignoring a connection never buys
+/// more time. Each accepted connection then gets a read cutoff of
+/// `min(read_cap, what is left of that deadline)` measured from a single clock sample
+/// at accept; `reads_payload_get` spends it on the connection rather than on each read,
+/// and starts no read once it is gone. Both bounds are logical -- see
+/// `reads_payload_get` for what a socket timeout can and cannot promise.
+///
+/// The request-line check is a shape match, not HTTP/1.x conformance: no header field
+/// syntax is parsed. Its job is to recognise the single GET this test's own client can
+/// make, not to validate the protocol.
 ///
 /// Panics with the observed count if the stage deadline expires before every body
 /// was served, which is the failure the refetch test exists to report.
@@ -889,12 +903,25 @@ fn serve_scripted_bodies(
     let mut deadline = Instant::now() + first_request;
     let mut served = 0usize;
     while served < bodies.len() {
+        // The stage deadline is checked on every pass, not only when `accept` comes
+        // up empty: a connection stream that carries no request must not be able to
+        // keep this timeout from ever being evaluated.
+        assert!(
+            Instant::now() < deadline,
+            "expected {} requests, got {} before the deadline",
+            bodies.len(),
+            served
+        );
         match listener.accept() {
             Ok((mut socket, _)) => {
-                // A connection must not outlive the stage it was accepted in, and it
-                // does not get the full cap when less than that is left of it.
-                let left = deadline.saturating_duration_since(Instant::now());
-                let budget_end = Instant::now() + std::cmp::min(read_cap, left);
+                // One sample, so the connection's cutoff is `min(read_cap, left)` from
+                // the moment it was accepted and cannot drift past the stage deadline
+                // by the width of a second reading of the clock. The separate
+                // `OVERSHOOT` inside `reads_payload_get` is still only a delivery
+                // tolerance for the read already in flight.
+                let accepted_at = Instant::now();
+                let left = deadline.saturating_duration_since(accepted_at);
+                let budget_end = accepted_at + std::cmp::min(read_cap, left);
                 if reads_payload_get(&mut socket, budget_end) {
                     counter.fetch_add(1, Ordering::SeqCst);
                     let body = bodies[served];
@@ -910,12 +937,6 @@ fn serve_scripted_bodies(
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(
-                    Instant::now() < deadline,
-                    "expected {} requests, got {} before the deadline",
-                    bodies.len(),
-                    served
-                );
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(error) => panic!("retry server accept failed: {error}"),
@@ -924,8 +945,9 @@ fn serve_scripted_bodies(
 }
 
 /// The refetch test's grace window: keep accepting until `accept_window` elapses
-/// and count only the connections that delivered a complete `GET /payload` head,
-/// answering those with [`REFUSED`].
+/// and count only the connections whose complete request head carries the exact
+/// expected request line (`GET /payload HTTP/1.0` or `HTTP/1.1`), answering those
+/// with [`REFUSED`].
 ///
 /// Split out of the test body so the counting rule can be driven directly with raw
 /// connections; the target test's own success path never reaches this branch, so
@@ -1117,8 +1139,11 @@ fn main_serving_loop_ignores_connections_that_ask_for_nothing() {
     // The mode the refetch test puts the listener in.
     listener.set_nonblocking(true).unwrap();
     let counter = Arc::new(AtomicUsize::new(0));
+    // A channel rather than `join`: this loop is supposed to finish, and a version of
+    // it that never does has to fail the test instead of hanging the suite.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
     let server_counter = counter.clone();
-    let server = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         serve_scripted_bodies(
             &listener,
             &server_counter,
@@ -1126,7 +1151,8 @@ fn main_serving_loop_ignores_connections_that_ask_for_nothing() {
             Duration::from_secs(10),
             Duration::from_secs(10),
             Duration::from_millis(300),
-        )
+        );
+        let _ = done_tx.send(());
     });
 
     // 1. A well-formed head for the wrong resource. Reading it to EOF is what times
@@ -1173,13 +1199,118 @@ fn main_serving_loop_ignores_connections_that_ask_for_nothing() {
     second.read_to_string(&mut got).unwrap();
     assert!(got.ends_with("correct"), "{got:?}");
 
-    // Joining the server thread is what makes the count final before it is read; the
-    // loop cannot outlive its own stage deadlines, so this join is bounded.
-    server.join().unwrap();
+    // The loop reporting in is what makes the count final before it is read. The bound
+    // is above the sum of the client-side read timeouts, so a loop that stops making
+    // progress fails here rather than hanging the suite.
+    done_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the serving loop never finished, so its waits are unbounded");
     assert_eq!(
         counter.load(Ordering::SeqCst),
         2,
         "three connections arrived, two of them requests"
+    );
+}
+
+/// The serving loop reports its stage deadline *at* the deadline, not after whatever
+/// the connections queued in front of it happen to cost. Fifteen silent connections
+/// wait in the accept queue before the loop starts, against a 300 ms stage and a
+/// 100 ms per-connection read cap, so the stage has to be declared lost at about
+/// 300 ms with the queue still untouched. A loop that armed a fixed 10 s socket
+/// timeout per connection and consulted the deadline only when `accept` came up empty
+/// sat in the first connection for 10 s instead -- measured, not assumed.
+#[test]
+fn main_serving_loop_deadline_is_not_starved_by_connections() {
+    use std::net::TcpStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let stage = Duration::from_millis(300);
+    let read_cap = Duration::from_millis(100);
+    // Fifteen silent connections need about 1.5 s of loop time, five times the stage.
+    let queued = 15usize;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let counter = Arc::new(AtomicUsize::new(0));
+
+    // Handshake first, send nothing, and hold the sockets open until the loop is done:
+    // they are all in the accept queue before the server takes its first look.
+    let silent: Vec<TcpStream> = (0..queued)
+        .map(|_| TcpStream::connect(address).unwrap())
+        .collect();
+
+    let server_counter = counter.clone();
+    // `catch_unwind` into a channel: the loop is expected to end by tripping its own
+    // stage assertion, and either ending has to reach this thread, so a loop that blocks
+    // on a connection fails the bounded `recv` below instead of hanging the suite.
+    //
+    // Both ends of the measurement are taken inside the worker. Sampling the start in
+    // the parent after `spawn` lets a worker that ran first spend the whole stage before
+    // the parent resumes; sampling the end in the parent after `recv_timeout` folds the
+    // parent's own wake-up delay into the result. Either way `waited` would describe the
+    // parent's scheduling rather than the loop's, and fail a loop that behaved correctly.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            serve_scripted_bodies(
+                &listener,
+                &server_counter,
+                &["never served"],
+                stage,
+                stage,
+                read_cap,
+            );
+        }));
+        let waited = started.elapsed();
+        let _ = done_tx.send((waited, outcome));
+    });
+
+    let (waited, outcome) = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the serving loop never finished, so its waits are unbounded");
+    drop(silent);
+
+    // "It panicked" is not the expected outcome -- why it panicked is. A failed
+    // `set_read_timeout`, an accept error, or an assertion elsewhere in these helpers
+    // unwinds just the same, and treating any of them as the deadline would let this
+    // test pass for reasons that have nothing to do with what it claims to check.
+    let panic_message = match outcome {
+        Ok(()) => {
+            panic!("the serving loop finished without tripping its stage deadline: {waited:?}")
+        }
+        Err(payload) => payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| {
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_string())
+            })
+            .unwrap_or_else(|| "panic with a non-string payload".to_string()),
+    };
+    assert!(
+        panic_message.contains("expected 1 requests, got 0 before the deadline"),
+        "unexpected panic instead of the stage deadline: {panic_message}"
+    );
+    // The abort is expected at `stage + read_cap` (~400 ms). The bound is deliberately
+    // loose in both directions: a saturated runner can delay a correct pass by
+    // hundreds of ms, while the shape this guards against -- a fixed 10 s socket
+    // timeout per connection -- is an order of magnitude away. With the per-connection
+    // read cutoff already in place, a queue drained past the deadline reaches
+    // `WouldBlock` in the same millisecond, so the check's position in the loop is not
+    // separately observable here; what this pins is how long one connection may block.
+    assert!(
+        waited >= stage && waited < Duration::from_secs(3),
+        "the queued connections postponed the deadline check: {waited:?}"
+    );
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        0,
+        "connections without the expected request line must not count"
     );
 }
 
@@ -1229,8 +1360,8 @@ fn grace_window_request_lines_are_matched_exactly() {
 }
 
 /// `reads_payload_get` detects requests, not connections: every shape of
-/// "connected, but no request" is false, and only a complete `GET /payload` head
-/// is true.
+/// "connected, but no request" is false, and only a complete head carrying the exact
+/// expected request line is true.
 #[test]
 fn grace_window_reads_ignore_connections_without_a_request() {
     use std::io::Write;
@@ -1245,18 +1376,27 @@ fn grace_window_reads_ignore_connections_without_a_request() {
     let reads =
         |socket: &mut std::net::TcpStream| reads_payload_get(socket, Instant::now() + budget);
 
-    // 1. Handshake only, and the client stays connected. The reader has to give up
-    //    on its budget instead of waiting for a request that never arrives: an
-    //    expired `SO_RCVTIMEO` of zero (or a non-blocking socket) would have
-    //    parked here forever.
+    // 1. Handshake only, and the client stays connected: the reader must give up on its
+    //    budget instead of waiting for a request that never arrives. The wait is
+    //    measured inside the reader and reported through a bounded channel -- a
+    //    stopwatch upper bound written in the parent cannot survive a saturated runner
+    //    (it cost 2 of 10 runs on 16 busy loops), while no bound at all would let an
+    //    un-armed timeout park the suite.
     let silent = std::net::TcpStream::connect(address).unwrap();
-    let started = Instant::now();
     let mut socket = accept();
-    assert!(!reads(&mut socket));
-    let waited = started.elapsed();
+    let (waited_tx, waited_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let counted = reads_payload_get(&mut socket, started + budget);
+        let _ = waited_tx.send((counted, started.elapsed()));
+    });
+    let (counted, waited) = waited_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a silent connection parked the reader instead of giving up on its budget");
+    assert!(!counted, "a silent connection must not be a request");
     assert!(
-        waited >= budget && waited < budget + Duration::from_millis(500),
-        "a silent connection waited {waited:?} on a {budget:?} budget"
+        waited >= budget,
+        "the reader returned before spending its budget: {waited:?} of {budget:?}"
     );
 
     // 2. Connected and closed before sending: a clean EOF is not a request.
@@ -1289,9 +1429,11 @@ fn grace_window_reads_ignore_connections_without_a_request() {
     let mut socket = accept();
     assert!(reads(&mut socket));
 
-    // 6. A head larger than one read's buffer: the pieces accumulate within the
-    //    same budget, which is spent on the connection rather than on a read, so
-    //    the reader is back before the budget is gone.
+    // 6. A head larger than one read's buffer: the pieces accumulate against the one
+    //    cutoff for the connection and are recognised as a whole. `reads` returning true
+    //    is the assertion. How the budget is spent across reads belongs to the dribble
+    //    test, so there is no wall-clock bound here -- a parent preempted right after the
+    //    reader returns would fail one for nothing.
     let mut chunked = std::net::TcpStream::connect(address).unwrap();
     let head = format!(
         "GET /payload HTTP/1.1\r\nhost: x\r\nx-padding: {}\r\n\r\n",
@@ -1299,13 +1441,7 @@ fn grace_window_reads_ignore_connections_without_a_request() {
     );
     chunked.write_all(head.as_bytes()).unwrap();
     let mut socket = accept();
-    let started = Instant::now();
     assert!(reads(&mut socket));
-    assert!(
-        started.elapsed() < budget,
-        "a head already on the wire waited out its budget: {:?}",
-        started.elapsed()
-    );
 }
 
 /// A connection's read budget belongs to the connection, not to each read: a
@@ -1319,15 +1455,22 @@ fn grace_window_read_budget_belongs_to_the_connection() {
     let budget = Duration::from_millis(150);
     // Pieces 100 ms apart on a 150 ms budget is the shape that separates the two
     // models: every individual gap fits in one read's timeout, so a reader that
-    // re-armed the full budget per read would still be waiting when the
-    // terminator lands and would count this head. The sleeps are the slow client
-    // under test, not a wait in the tested path -- the reader returns at its
-    // budget, and scheduling drift can only push the pieces later, which is the
-    // direction this test expects anyway.
+    // re-armed the full budget per read would still be waiting when the terminator
+    // lands and would count this head. The sleeps belong to the slow client under
+    // test, not to the measured path -- the reader returns at its own budget.
     let gap = Duration::from_millis(100);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    // The dribble is anchored to the reader's clock by a token sent right after the
+    // cutoff is computed. Started on spawn instead, a parent descheduled between
+    // `spawn` and `Instant::now()` could find all three pieces already buffered when
+    // the reader begins, and a head that is supposed to arrive too late would look
+    // complete for purely scheduling reasons.
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        if go_rx.recv().is_err() {
+            return;
+        }
         let pieces: [&[u8]; 3] = [b"GET /pay", b"load HTTP/1.1\r\n", b"\r\n"];
         for piece in pieces {
             // The reader leaves at its budget, so the later writes fail; that
@@ -1341,6 +1484,9 @@ fn grace_window_read_budget_belongs_to_the_connection() {
 
     let (mut socket, _) = listener.accept().unwrap();
     let started = Instant::now();
+    go_tx
+        .send(())
+        .expect("the dribbling client thread is already gone");
     let counted = reads_payload_get(&mut socket, started + budget);
     let waited = started.elapsed();
     assert!(
@@ -1348,7 +1494,7 @@ fn grace_window_read_budget_belongs_to_the_connection() {
         "a head arriving after the budget is not a request"
     );
     assert!(
-        waited >= budget && waited < Duration::from_millis(900),
+        waited >= budget && waited < Duration::from_secs(3),
         "the connection waited {waited:?} on a {budget:?} budget"
     );
 }
@@ -1377,8 +1523,8 @@ fn grace_window_starts_no_read_after_its_budget() {
     let started = Instant::now();
     assert!(!reads_payload_get(&mut socket, spent));
     assert!(
-        started.elapsed() < Duration::from_millis(100),
-        "an expired budget still waited: {:?}",
+        started.elapsed() < Duration::from_secs(2),
+        "an expired budget did not return at once: {:?}",
         started.elapsed()
     );
     socket
@@ -1405,7 +1551,14 @@ fn grace_window_starts_no_read_after_its_budget() {
     dribble
         .write_all(b"GET /payload HTTP/1.1\r\nhost: x\r\n")
         .unwrap();
+    // The late terminator is scheduled from the reader's clock, not from `spawn`: a
+    // parent descheduled between the two would push the cutoff past a terminator that
+    // had already landed, and a head this test must reject would look complete.
+    let (late_tx, late_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        if late_rx.recv().is_err() {
+            return;
+        }
         // Ten times the cutoff below, so that only a reader which genuinely started
         // a new read -- not one the scheduler happened to delay -- could consume this.
         std::thread::sleep(Duration::from_millis(400));
@@ -1413,6 +1566,9 @@ fn grace_window_starts_no_read_after_its_budget() {
     });
     let mut socket = listener.accept().unwrap().0;
     let started = Instant::now();
+    late_tx
+        .send(())
+        .expect("the late-terminator thread is already gone");
     assert!(
         !reads_payload_get(&mut socket, started + Duration::from_millis(40)),
         "a head completed after the cutoff must not count"
@@ -1430,9 +1586,9 @@ fn grace_window_starts_no_read_after_its_budget() {
 }
 
 /// What the refetch test's `requests == 2` depends on: inside the grace window a
-/// connection raises the counter only when it delivered a complete [`REFUSED`]-
-/// worthy request, and only that connection is answered. Six connections, one
-/// request, in a window too short to read the stalled ones first.
+/// connection raises the counter only when its complete head carries the exact
+/// expected request line, and only that connection is answered. Eight connections,
+/// one request, with four stalled ones queued ahead of it.
 #[test]
 fn grace_window_counts_only_request_heads() {
     use std::io::{Read, Write};
@@ -1446,10 +1602,20 @@ fn grace_window_counts_only_request_heads() {
 
     // Every client is connected -- and has sent whatever it sends -- before the
     // window opens, so the accept queue fixes the order and no sleeps are needed.
+    // Four of them stall for a whole read budget each, and the real request is
+    // queued last behind them.
     let silent = std::net::TcpStream::connect(address).unwrap();
-    let mut partial = std::net::TcpStream::connect(address).unwrap();
-    partial
-        .write_all(b"GET /payload HTTP/1.1\r\nhost: x\r\n")
+    let mut partial_a = std::net::TcpStream::connect(address).unwrap();
+    partial_a
+        .write_all(b"GET /payload HTTP/1.1\r\nhost: a\r\n")
+        .unwrap();
+    let mut partial_b = std::net::TcpStream::connect(address).unwrap();
+    partial_b
+        .write_all(b"GET /payload HTTP/1.1\r\nhost: b\r\n")
+        .unwrap();
+    let mut partial_c = std::net::TcpStream::connect(address).unwrap();
+    partial_c
+        .write_all(b"GET /payload HTTP/1.1\r\nhost: c\r\n")
         .unwrap();
     drop(std::net::TcpStream::connect(address).unwrap());
     let mut prefix = std::net::TcpStream::connect(address).unwrap();
@@ -1466,20 +1632,23 @@ fn grace_window_counts_only_request_heads() {
         .unwrap();
 
     let counter = Arc::new(AtomicUsize::new(0));
-    // The window is deliberately shorter than two stalled reads: connections are
-    // accepted as they arrive and read on their own threads, so the last one -- the
-    // only real request -- still counts. A window that read connections in turn
-    // would have run out before reaching it.
+    // Four stalled connections need 1.6 s if they were read in turn, so a loop that
+    // let them block the listener would never reach the real request inside this
+    // window. Reading each on its own thread is what makes the last one count. The
+    // scales are deliberately wide: the window has to leave the accept loop room to
+    // reach all eight connections even after a few scheduler slices, which a
+    // 250 ms/150 ms version of this test did not, and got wrong on a saturated
+    // Windows runner.
     count_extra_requests(
         &listener,
         counter.clone(),
-        Duration::from_millis(250),
-        Duration::from_millis(150),
+        Duration::from_millis(1200),
+        Duration::from_millis(400),
     );
     assert_eq!(
         counter.load(Ordering::SeqCst),
         1,
-        "six connections arrived, one of them a request"
+        "eight connections arrived, one of them a request"
     );
 
     // The counted request was answered; the request-less ones were not answered
@@ -1488,7 +1657,7 @@ fn grace_window_counts_only_request_heads() {
     let mut answer = String::new();
     client.read_to_string(&mut answer).unwrap();
     assert!(answer.contains("500 Internal Server Error"), "{answer:?}");
-    for mut noise in [silent, partial, prefix, version] {
+    for mut noise in [silent, partial_a, partial_b, partial_c, prefix, version] {
         let mut reply = String::new();
         let _ = noise.read_to_string(&mut reply);
         assert!(
