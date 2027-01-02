@@ -1247,10 +1247,11 @@ fn main_serving_loop_deadline_is_not_starved_by_connections() {
     // stage assertion, and either ending has to reach this thread, so a loop that blocks
     // on a connection fails the bounded `recv` below instead of hanging the suite.
     //
-    // The clock starts inside the worker and travels back with the outcome. Sampling it
-    // in the parent after `spawn` is a race the test cannot win: a worker scheduled first
-    // can spend the whole stage before the parent resumes, and `waited >= stage` would
-    // then fail on a loop that behaved perfectly.
+    // Both ends of the measurement are taken inside the worker. Sampling the start in
+    // the parent after `spawn` lets a worker that ran first spend the whole stage before
+    // the parent resumes; sampling the end in the parent after `recv_timeout` folds the
+    // parent's own wake-up delay into the result. Either way `waited` would describe the
+    // parent's scheduling rather than the loop's, and fail a loop that behaved correctly.
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let started = Instant::now();
@@ -1264,13 +1265,13 @@ fn main_serving_loop_deadline_is_not_starved_by_connections() {
                 read_cap,
             );
         }));
-        let _ = done_tx.send((started, outcome));
+        let waited = started.elapsed();
+        let _ = done_tx.send((waited, outcome));
     });
 
-    let (started, outcome) = done_rx
+    let (waited, outcome) = done_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("the serving loop never finished, so its waits are unbounded");
-    let waited = started.elapsed();
     drop(silent);
 
     // "It panicked" is not the expected outcome -- why it panicked is. A failed
@@ -1429,9 +1430,10 @@ fn grace_window_reads_ignore_connections_without_a_request() {
     assert!(reads(&mut socket));
 
     // 6. A head larger than one read's buffer: the pieces accumulate against the one
-    //    cutoff for the connection, so the reader returns with the head instead of
-    //    waiting it out. The bound is generous -- what matters is the result, and that
-    //    the second read did not restart a budget of its own.
+    //    cutoff for the connection and are recognised as a whole. `reads` returning true
+    //    is the assertion. How the budget is spent across reads belongs to the dribble
+    //    test, so there is no wall-clock bound here -- a parent preempted right after the
+    //    reader returns would fail one for nothing.
     let mut chunked = std::net::TcpStream::connect(address).unwrap();
     let head = format!(
         "GET /payload HTTP/1.1\r\nhost: x\r\nx-padding: {}\r\n\r\n",
@@ -1439,13 +1441,7 @@ fn grace_window_reads_ignore_connections_without_a_request() {
     );
     chunked.write_all(head.as_bytes()).unwrap();
     let mut socket = accept();
-    let started = Instant::now();
     assert!(reads(&mut socket));
-    assert!(
-        started.elapsed() < budget + Duration::from_millis(300),
-        "a head already on the wire waited out its budget: {:?}",
-        started.elapsed()
-    );
 }
 
 /// A connection's read budget belongs to the connection, not to each read: a
