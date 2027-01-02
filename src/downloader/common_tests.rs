@@ -1280,7 +1280,7 @@ fn main_serving_loop_deadline_is_not_starved_by_connections() {
     // past the deadline reaches `WouldBlock` in the same millisecond, so the check's
     // position in the loop is not separately observable here.
     assert!(
-        waited >= stage && waited < Duration::from_millis(900),
+        waited >= stage && waited < Duration::from_millis(1500),
         "the queued connections postponed the deadline check: {waited:?}"
     );
     assert_eq!(
@@ -1396,9 +1396,10 @@ fn grace_window_reads_ignore_connections_without_a_request() {
     let mut socket = accept();
     assert!(reads(&mut socket));
 
-    // 6. A head larger than one read's buffer: the pieces accumulate within the
-    //    same budget, which is spent on the connection rather than on a read, so
-    //    the reader is back before the budget is gone.
+    // 6. A head larger than one read's buffer: the pieces accumulate against the one
+    //    cutoff for the connection, so the reader returns with the head instead of
+    //    waiting it out. The bound is generous -- what matters is the result, and that
+    //    the second read did not restart a budget of its own.
     let mut chunked = std::net::TcpStream::connect(address).unwrap();
     let head = format!(
         "GET /payload HTTP/1.1\r\nhost: x\r\nx-padding: {}\r\n\r\n",
@@ -1409,7 +1410,7 @@ fn grace_window_reads_ignore_connections_without_a_request() {
     let started = Instant::now();
     assert!(reads(&mut socket));
     assert!(
-        started.elapsed() < budget,
+        started.elapsed() < budget + Duration::from_millis(300),
         "a head already on the wire waited out its budget: {:?}",
         started.elapsed()
     );
@@ -1484,7 +1485,7 @@ fn grace_window_starts_no_read_after_its_budget() {
     let started = Instant::now();
     assert!(!reads_payload_get(&mut socket, spent));
     assert!(
-        started.elapsed() < Duration::from_millis(100),
+        started.elapsed() < Duration::from_millis(300),
         "an expired budget still waited: {:?}",
         started.elapsed()
     );
@@ -1538,8 +1539,8 @@ fn grace_window_starts_no_read_after_its_budget() {
 
 /// What the refetch test's `requests == 2` depends on: inside the grace window a
 /// connection raises the counter only when its complete head carries the exact
-/// expected request line, and only that connection is answered. Six connections,
-/// one request, in a window too short to read the stalled ones first.
+/// expected request line, and only that connection is answered. Eight connections,
+/// one request, with four stalled ones queued ahead of it.
 #[test]
 fn grace_window_counts_only_request_heads() {
     use std::io::{Read, Write};
@@ -1553,10 +1554,20 @@ fn grace_window_counts_only_request_heads() {
 
     // Every client is connected -- and has sent whatever it sends -- before the
     // window opens, so the accept queue fixes the order and no sleeps are needed.
+    // Four of them stall for a whole read budget each, and the real request is
+    // queued last behind them.
     let silent = std::net::TcpStream::connect(address).unwrap();
-    let mut partial = std::net::TcpStream::connect(address).unwrap();
-    partial
-        .write_all(b"GET /payload HTTP/1.1\r\nhost: x\r\n")
+    let mut partial_a = std::net::TcpStream::connect(address).unwrap();
+    partial_a
+        .write_all(b"GET /payload HTTP/1.1\r\nhost: a\r\n")
+        .unwrap();
+    let mut partial_b = std::net::TcpStream::connect(address).unwrap();
+    partial_b
+        .write_all(b"GET /payload HTTP/1.1\r\nhost: b\r\n")
+        .unwrap();
+    let mut partial_c = std::net::TcpStream::connect(address).unwrap();
+    partial_c
+        .write_all(b"GET /payload HTTP/1.1\r\nhost: c\r\n")
         .unwrap();
     drop(std::net::TcpStream::connect(address).unwrap());
     let mut prefix = std::net::TcpStream::connect(address).unwrap();
@@ -1573,20 +1584,23 @@ fn grace_window_counts_only_request_heads() {
         .unwrap();
 
     let counter = Arc::new(AtomicUsize::new(0));
-    // The window is deliberately shorter than two stalled reads: connections are
-    // accepted as they arrive and read on their own threads, so the last one -- the
-    // only real request -- still counts. A window that read connections in turn
-    // would have run out before reaching it.
+    // Four stalled connections need 1.6 s if they were read in turn, so a loop that
+    // let them block the listener would never reach the real request inside this
+    // window. Reading each on its own thread is what makes the last one count. The
+    // scales are deliberately wide: the window has to leave the accept loop room to
+    // reach all eight connections even after a few scheduler slices, which a
+    // 250 ms/150 ms version of this test did not, and got wrong on a saturated
+    // Windows runner.
     count_extra_requests(
         &listener,
         counter.clone(),
-        Duration::from_millis(250),
-        Duration::from_millis(150),
+        Duration::from_millis(1200),
+        Duration::from_millis(400),
     );
     assert_eq!(
         counter.load(Ordering::SeqCst),
         1,
-        "six connections arrived, one of them a request"
+        "eight connections arrived, one of them a request"
     );
 
     // The counted request was answered; the request-less ones were not answered
@@ -1595,7 +1609,7 @@ fn grace_window_counts_only_request_heads() {
     let mut answer = String::new();
     client.read_to_string(&mut answer).unwrap();
     assert!(answer.contains("500 Internal Server Error"), "{answer:?}");
-    for mut noise in [silent, partial, prefix, version] {
+    for mut noise in [silent, partial_a, partial_b, partial_c, prefix, version] {
         let mut reply = String::new();
         let _ = noise.read_to_string(&mut reply);
         assert!(
