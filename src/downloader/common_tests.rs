@@ -1244,11 +1244,17 @@ fn main_serving_loop_deadline_is_not_starved_by_connections() {
 
     let server_counter = counter.clone();
     // `catch_unwind` into a channel: the loop is expected to end by tripping its own
-    // stage assertion, and either ending has to reach this thread. A loop that blocks on
-    // a connection fails the bounded `recv` below instead of hanging the suite.
+    // stage assertion, and either ending has to reach this thread, so a loop that blocks
+    // on a connection fails the bounded `recv` below instead of hanging the suite.
+    //
+    // The clock starts inside the worker and travels back with the outcome. Sampling it
+    // in the parent after `spawn` is a race the test cannot win: a worker scheduled first
+    // can spend the whole stage before the parent resumes, and `waited >= stage` would
+    // then fail on a loop that behaved perfectly.
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let aborted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let started = Instant::now();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             serve_scripted_bodies(
                 &listener,
                 &server_counter,
@@ -1257,30 +1263,47 @@ fn main_serving_loop_deadline_is_not_starved_by_connections() {
                 stage,
                 read_cap,
             );
-        }))
-        .is_err();
-        let _ = done_tx.send(aborted);
+        }));
+        let _ = done_tx.send((started, outcome));
     });
 
-    let started = Instant::now();
-    let aborted = done_rx
+    let (started, outcome) = done_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("the serving loop never finished, so its waits are unbounded");
     let waited = started.elapsed();
     drop(silent);
 
+    // "It panicked" is not the expected outcome -- why it panicked is. A failed
+    // `set_read_timeout`, an accept error, or an assertion elsewhere in these helpers
+    // unwinds just the same, and treating any of them as the deadline would let this
+    // test pass for reasons that have nothing to do with what it claims to check.
+    let panic_message = match outcome {
+        Ok(()) => {
+            panic!("the serving loop finished without tripping its stage deadline: {waited:?}")
+        }
+        Err(payload) => payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| {
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_string())
+            })
+            .unwrap_or_else(|| "panic with a non-string payload".to_string()),
+    };
     assert!(
-        aborted,
-        "the stage deadline was expected to abort the loop, but it finished cleanly"
+        panic_message.contains("expected 1 requests, got 0 before the deadline"),
+        "unexpected panic instead of the stage deadline: {panic_message}"
     );
-    // `stage + read_cap` is the latest a per-pass check can report. The bound sits far
-    // under `queued * read_cap` (1.5 s), the time it takes to work the queue off one
-    // blocking read at a time. What this pins is how long a single connection may block
-    // the loop: with the per-connection read cutoff already in place, a queue drained
-    // past the deadline reaches `WouldBlock` in the same millisecond, so the check's
-    // position in the loop is not separately observable here.
+    // The abort is expected at `stage + read_cap` (~400 ms). The bound is deliberately
+    // loose in both directions: a saturated runner can delay a correct pass by
+    // hundreds of ms, while the shape this guards against -- a fixed 10 s socket
+    // timeout per connection -- is an order of magnitude away. With the per-connection
+    // read cutoff already in place, a queue drained past the deadline reaches
+    // `WouldBlock` in the same millisecond, so the check's position in the loop is not
+    // separately observable here; what this pins is how long one connection may block.
     assert!(
-        waited >= stage && waited < Duration::from_millis(1500),
+        waited >= stage && waited < Duration::from_secs(3),
         "the queued connections postponed the deadline check: {waited:?}"
     );
     assert_eq!(
@@ -1352,18 +1375,27 @@ fn grace_window_reads_ignore_connections_without_a_request() {
     let reads =
         |socket: &mut std::net::TcpStream| reads_payload_get(socket, Instant::now() + budget);
 
-    // 1. Handshake only, and the client stays connected. The reader has to give up
-    //    on its budget instead of waiting for a request that never arrives: an
-    //    expired `SO_RCVTIMEO` of zero (or a non-blocking socket) would have
-    //    parked here forever.
+    // 1. Handshake only, and the client stays connected: the reader must give up on its
+    //    budget instead of waiting for a request that never arrives. The wait is
+    //    measured inside the reader and reported through a bounded channel -- a
+    //    stopwatch upper bound written in the parent cannot survive a saturated runner
+    //    (it cost 2 of 10 runs on 16 busy loops), while no bound at all would let an
+    //    un-armed timeout park the suite.
     let silent = std::net::TcpStream::connect(address).unwrap();
-    let started = Instant::now();
     let mut socket = accept();
-    assert!(!reads(&mut socket));
-    let waited = started.elapsed();
+    let (waited_tx, waited_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let counted = reads_payload_get(&mut socket, started + budget);
+        let _ = waited_tx.send((counted, started.elapsed()));
+    });
+    let (counted, waited) = waited_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a silent connection parked the reader instead of giving up on its budget");
+    assert!(!counted, "a silent connection must not be a request");
     assert!(
-        waited >= budget && waited < budget + Duration::from_millis(500),
-        "a silent connection waited {waited:?} on a {budget:?} budget"
+        waited >= budget,
+        "the reader returned before spending its budget: {waited:?} of {budget:?}"
     );
 
     // 2. Connected and closed before sending: a clean EOF is not a request.
@@ -1427,15 +1459,22 @@ fn grace_window_read_budget_belongs_to_the_connection() {
     let budget = Duration::from_millis(150);
     // Pieces 100 ms apart on a 150 ms budget is the shape that separates the two
     // models: every individual gap fits in one read's timeout, so a reader that
-    // re-armed the full budget per read would still be waiting when the
-    // terminator lands and would count this head. The sleeps are the slow client
-    // under test, not a wait in the tested path -- the reader returns at its
-    // budget, and scheduling drift can only push the pieces later, which is the
-    // direction this test expects anyway.
+    // re-armed the full budget per read would still be waiting when the terminator
+    // lands and would count this head. The sleeps belong to the slow client under
+    // test, not to the measured path -- the reader returns at its own budget.
     let gap = Duration::from_millis(100);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    // The dribble is anchored to the reader's clock by a token sent right after the
+    // cutoff is computed. Started on spawn instead, a parent descheduled between
+    // `spawn` and `Instant::now()` could find all three pieces already buffered when
+    // the reader begins, and a head that is supposed to arrive too late would look
+    // complete for purely scheduling reasons.
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        if go_rx.recv().is_err() {
+            return;
+        }
         let pieces: [&[u8]; 3] = [b"GET /pay", b"load HTTP/1.1\r\n", b"\r\n"];
         for piece in pieces {
             // The reader leaves at its budget, so the later writes fail; that
@@ -1449,6 +1488,9 @@ fn grace_window_read_budget_belongs_to_the_connection() {
 
     let (mut socket, _) = listener.accept().unwrap();
     let started = Instant::now();
+    go_tx
+        .send(())
+        .expect("the dribbling client thread is already gone");
     let counted = reads_payload_get(&mut socket, started + budget);
     let waited = started.elapsed();
     assert!(
@@ -1456,7 +1498,7 @@ fn grace_window_read_budget_belongs_to_the_connection() {
         "a head arriving after the budget is not a request"
     );
     assert!(
-        waited >= budget && waited < Duration::from_millis(900),
+        waited >= budget && waited < Duration::from_secs(3),
         "the connection waited {waited:?} on a {budget:?} budget"
     );
 }
@@ -1485,8 +1527,8 @@ fn grace_window_starts_no_read_after_its_budget() {
     let started = Instant::now();
     assert!(!reads_payload_get(&mut socket, spent));
     assert!(
-        started.elapsed() < Duration::from_millis(300),
-        "an expired budget still waited: {:?}",
+        started.elapsed() < Duration::from_secs(2),
+        "an expired budget did not return at once: {:?}",
         started.elapsed()
     );
     socket
@@ -1513,7 +1555,14 @@ fn grace_window_starts_no_read_after_its_budget() {
     dribble
         .write_all(b"GET /payload HTTP/1.1\r\nhost: x\r\n")
         .unwrap();
+    // The late terminator is scheduled from the reader's clock, not from `spawn`: a
+    // parent descheduled between the two would push the cutoff past a terminator that
+    // had already landed, and a head this test must reject would look complete.
+    let (late_tx, late_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        if late_rx.recv().is_err() {
+            return;
+        }
         // Ten times the cutoff below, so that only a reader which genuinely started
         // a new read -- not one the scheduler happened to delay -- could consume this.
         std::thread::sleep(Duration::from_millis(400));
@@ -1521,6 +1570,9 @@ fn grace_window_starts_no_read_after_its_budget() {
     });
     let mut socket = listener.accept().unwrap().0;
     let started = Instant::now();
+    late_tx
+        .send(())
+        .expect("the late-terminator thread is already gone");
     assert!(
         !reads_payload_get(&mut socket, started + Duration::from_millis(40)),
         "a head completed after the cutoff must not count"
