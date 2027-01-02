@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.24](https://github.com/loonghao/msvc-kit/compare/v0.2.23...v0.2.24) (2027-01-02)
+
+
+### Bug Fixes
+
+* **ci:** update release test and allow two-segment MSVC lock versions ([24b1122](https://github.com/loonghao/msvc-kit/commit/24b1122c137067e3c96be9b8049b2e38c84293d9))
+* **lock:** reject legacy VS2015 14.0 while allowing modern two-segment MSVC versions ([7e2d8ff](https://github.com/loonghao/msvc-kit/commit/7e2d8ffe9d7d1df5011b6448c11572802087d76b))
+
+
+### Dependencies
+
+* update Rust crate zip to v9.4.1 ([901f20f](https://github.com/loonghao/msvc-kit/commit/901f20f4f4d6d4f9825b145b23c33736e7b8da01))
+
+
+### Miscellaneous
+
+* merge main into test/downloader-refetch-assert-request-count ([46a0d99](https://github.com/loonghao/msvc-kit/commit/46a0d9941124fd064c7393face22f5b14848d1fd))
+
 ## [0.2.23](https://github.com/loonghao/msvc-kit/compare/v0.2.22...v0.2.23) (2026-10-25)
 
 
