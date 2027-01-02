@@ -748,18 +748,26 @@ fn is_payload_get(line: &[u8]) -> bool {
 /// whether it was the extra `GET /payload` this test counts.
 ///
 /// A successful `accept()` only proves the TCP handshake: the peer may connect
-/// and never send a byte, or hang up immediately. Counting on that evidence
-/// would let a request-less connection inflate the request count, so the count
-/// waits for the request itself. Anything short of a complete, recognised
-/// request head returns false and leaves the counter alone: no data, an early
-/// close, an expired read budget, or a head this server does not parse.
+/// and never send a byte, or hang up immediately. Counting on that evidence would
+/// let a request-less connection inflate the request count, so the count waits for
+/// the request itself. Anything short of a complete, recognised request head
+/// returns false and leaves the counter alone: no data, an early close, an expired
+/// read budget, or a head this server does not parse.
 ///
-/// `budget` is the whole connection's read allowance, not a per-read one: the
-/// deadline is fixed when the connection is accepted and every read is armed with
-/// whatever is left of it, so a client that dribbles bytes cannot stretch the
-/// connection past `budget` plus the small overshoot the last armed read needs.
-/// The grace window deliberately does not bound this wait.
-fn reads_payload_get(socket: &mut std::net::TcpStream, budget: std::time::Duration) -> bool {
+/// `deadline` is the connection's read cutoff, taken when the connection was
+/// accepted (not when this function happens to start) so the budget measures the
+/// connection rather than the reader thread's scheduling. No read is *started*
+/// once it has passed: the loop returns first, so a client cannot earn a fresh
+/// allowance by dribbling bytes. Only the one read already in flight may finish
+/// afterwards, and a head is counted only if it completed within
+/// `deadline + OVERSHOOT`.
+///
+/// Both of those are logical bounds. `SO_RCVTIMEO` says when the OS is *allowed*
+/// to report a timeout, not when it must, and `Instant::now()` is sampled after a
+/// read returns, so a heavily loaded runner can hand back a byte or a timeout
+/// later than either bound. `OVERSHOOT` is the tolerance granted to that delivery
+/// delay -- it is not a hard real-time guarantee, and nothing here claims one.
+fn reads_payload_get(socket: &mut std::net::TcpStream, deadline: std::time::Instant) -> bool {
     use std::io::{ErrorKind, Read};
     use std::time::Instant;
 
@@ -767,12 +775,15 @@ fn reads_payload_get(socket: &mut std::net::TcpStream, budget: std::time::Durati
     // Linux (zero timeval) and on Windows (zero DWORD) alike, and sub-millisecond
     // values round down to it, so 1 ms is the shortest timeout armed here.
     const MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1);
-    // The one read already armed when the budget ends can land just after it;
-    // this hard stop is what keeps a byte-dribbling client off that slope.
+    // How late after `deadline` the read already in flight may land and still have
+    // its head counted. Covers delivery of that one read; it never licenses a new
+    // one, which is what the loop guard below is for.
     const OVERSHOOT: std::time::Duration = std::time::Duration::from_millis(2);
     // The client's own GET head is a few hundred bytes; anything larger is
     // either not this request or is dribbling bytes to own the window.
     const MAX_HEAD: usize = 16 * 1024;
+
+    let counted_deadline = deadline + OVERSHOOT;
 
     // A socket accepted from a non-blocking listener inherits non-blocking mode
     // on macOS/BSD but not on Linux or Windows, and a non-blocking socket ignores
@@ -781,16 +792,18 @@ fn reads_payload_get(socket: &mut std::net::TcpStream, budget: std::time::Durati
         .set_nonblocking(false)
         .expect("grace server could not switch the accepted socket to blocking mode");
 
-    let budget_end = Instant::now() + budget;
-    let hard_stop = budget_end + OVERSHOOT;
     let mut head = Vec::new();
     let mut chunk = [0u8; 512];
-    while Instant::now() < hard_stop {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            // Budget spent. Returning here is what keeps `OVERSHOOT` a tolerance
+            // for the in-flight read instead of a licence to start another one, and
+            // it leaves whatever the last read returned as the final answer.
+            return false;
+        }
         socket
-            .set_read_timeout(Some(std::cmp::max(
-                MIN_TIMEOUT,
-                budget_end.saturating_duration_since(Instant::now()),
-            )))
+            .set_read_timeout(Some(std::cmp::max(MIN_TIMEOUT, left)))
             .expect("grace server could not arm the socket read timeout");
         match socket.read(&mut chunk) {
             // Closed cleanly before sending anything.
@@ -801,7 +814,10 @@ fn reads_payload_get(socket: &mut std::net::TcpStream, budget: std::time::Durati
                     return false;
                 }
                 if let Some(head_end) = http_head_end(&head) {
-                    return is_payload_get(request_line(&head, head_end));
+                    // A head only counts if it landed while the connection still
+                    // owned its budget, `OVERSHOOT` of delivery delay aside.
+                    return Instant::now() < counted_deadline
+                        && is_payload_get(request_line(&head, head_end));
                 }
             }
             // An expired SO_RCVTIMEO surfaces as WouldBlock on Linux and macOS
@@ -828,8 +844,6 @@ fn reads_payload_get(socket: &mut std::net::TcpStream, budget: std::time::Durati
             Err(error) => panic!("grace server read failed: {error}"),
         }
     }
-    // Out of budget with no terminator in sight: not a request to count.
-    false
 }
 
 /// A request beyond the scripted pair is a bug, not a refused connection: answer
@@ -847,10 +861,12 @@ const REFUSED: &str =
 /// that test passing says nothing about it on its own.
 ///
 /// The window decides only which connections are *accepted*. Each accepted
-/// connection gets its own reader thread with a `read_budget` of its own, so a
-/// client that stalls can neither consume the whole window nor stop the listener
-/// from accepting the connections queued behind it. Every reader is joined before
-/// this returns, which is what makes the counter final for the assertion.
+/// connection gets its own reader thread, and its `read_budget` starts at the
+/// moment of `accept` -- the deadline is computed here and handed over, so thread
+/// scheduling cannot lengthen a connection that was supposed to be running out. A
+/// client that stalls can therefore neither consume the whole window nor stop the
+/// listener from accepting the connections queued behind it. Every reader is joined
+/// before this returns, which is what makes the counter final for the assertion.
 fn count_extra_requests(
     listener: &std::net::TcpListener,
     counter: Arc<std::sync::atomic::AtomicUsize>,
@@ -867,12 +883,13 @@ fn count_extra_requests(
         match listener.accept() {
             Ok((mut socket, _)) => {
                 let counter = counter.clone();
+                let budget_end = Instant::now() + read_budget;
                 readers.push(std::thread::spawn(move || {
                     // A finished handshake is not a request: only a complete,
                     // recognised `GET /payload` counts, and only then is the refusal
                     // written. A connection that stalls, sends a partial head, or
                     // closes immediately is dropped uncounted.
-                    if reads_payload_get(&mut socket, read_budget) {
+                    if reads_payload_get(&mut socket, budget_end) {
                         counter.fetch_add(1, Ordering::SeqCst);
                         // Best effort: the count already recorded the extra request,
                         // this short reply cannot fill a socket buffer, and the
@@ -1095,6 +1112,10 @@ fn grace_window_reads_ignore_connections_without_a_request() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let accept = || listener.accept().unwrap().0;
+    // A fresh cutoff per connection, the way the grace window hands one over at
+    // accept.
+    let reads =
+        |socket: &mut std::net::TcpStream| reads_payload_get(socket, Instant::now() + budget);
 
     // 1. Handshake only, and the client stays connected. The reader has to give up
     //    on its budget instead of waiting for a request that never arrives: an
@@ -1103,7 +1124,7 @@ fn grace_window_reads_ignore_connections_without_a_request() {
     let silent = std::net::TcpStream::connect(address).unwrap();
     let started = Instant::now();
     let mut socket = accept();
-    assert!(!reads_payload_get(&mut socket, budget));
+    assert!(!reads(&mut socket));
     let waited = started.elapsed();
     assert!(
         waited >= budget && waited < budget + Duration::from_millis(500),
@@ -1114,7 +1135,7 @@ fn grace_window_reads_ignore_connections_without_a_request() {
     drop(silent);
     drop(std::net::TcpStream::connect(address).unwrap());
     let mut socket = accept();
-    assert!(!reads_payload_get(&mut socket, budget));
+    assert!(!reads(&mut socket));
 
     // 3. Bytes, but no terminator: an unfinished head is not a request.
     let mut partial = std::net::TcpStream::connect(address).unwrap();
@@ -1122,7 +1143,7 @@ fn grace_window_reads_ignore_connections_without_a_request() {
         .write_all(b"GET /payload HTTP/1.1\r\nhost: x\r\n")
         .unwrap();
     let mut socket = accept();
-    assert!(!reads_payload_get(&mut socket, budget));
+    assert!(!reads(&mut socket));
 
     // 4. A terminated head that is not this request.
     let mut wrong = std::net::TcpStream::connect(address).unwrap();
@@ -1130,7 +1151,7 @@ fn grace_window_reads_ignore_connections_without_a_request() {
         .write_all(b"GET /payload.bin HTTP/1.1\r\nhost: x\r\n\r\n")
         .unwrap();
     let mut socket = accept();
-    assert!(!reads_payload_get(&mut socket, budget));
+    assert!(!reads(&mut socket));
 
     // 5. The request this test counts.
     let mut client = std::net::TcpStream::connect(address).unwrap();
@@ -1138,7 +1159,7 @@ fn grace_window_reads_ignore_connections_without_a_request() {
         .write_all(b"GET /payload HTTP/1.1\r\nhost: x\r\n\r\n")
         .unwrap();
     let mut socket = accept();
-    assert!(reads_payload_get(&mut socket, budget));
+    assert!(reads(&mut socket));
 
     // 6. A head larger than one read's buffer: the pieces accumulate within the
     //    same budget, which is spent on the connection rather than on a read, so
@@ -1151,7 +1172,7 @@ fn grace_window_reads_ignore_connections_without_a_request() {
     chunked.write_all(head.as_bytes()).unwrap();
     let mut socket = accept();
     let started = Instant::now();
-    assert!(reads_payload_get(&mut socket, budget));
+    assert!(reads(&mut socket));
     assert!(
         started.elapsed() < budget,
         "a head already on the wire waited out its budget: {:?}",
@@ -1192,7 +1213,7 @@ fn grace_window_read_budget_belongs_to_the_connection() {
 
     let (mut socket, _) = listener.accept().unwrap();
     let started = Instant::now();
-    let counted = reads_payload_get(&mut socket, budget);
+    let counted = reads_payload_get(&mut socket, started + budget);
     let waited = started.elapsed();
     assert!(
         !counted,
@@ -1201,6 +1222,80 @@ fn grace_window_read_budget_belongs_to_the_connection() {
     assert!(
         waited >= budget && waited < Duration::from_millis(900),
         "the connection waited {waited:?} on a {budget:?} budget"
+    );
+}
+
+/// The cutoff closes *reads*, not just the window: with the connection's budget
+/// gone the reader returns without starting another read, and a head that would
+/// only have completed after it is left uncounted -- and unread.
+#[test]
+fn grace_window_starts_no_read_after_its_budget() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    let head = b"GET /payload HTTP/1.1\r\nhost: x\r\n\r\n";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+
+    // 1. A whole request sitting in the buffer against a budget that is already
+    //    spent. The bytes being *still there* afterwards is the observation that no
+    //    read started at all -- a stopwatch cannot tell a read that consumed nothing
+    //    from no read.
+    let mut early = std::net::TcpStream::connect(address).unwrap();
+    early.write_all(head).unwrap();
+    let mut socket = listener.accept().unwrap().0;
+    let spent = Instant::now();
+    std::thread::sleep(Duration::from_millis(5)); // puts `spent` unambiguously past
+    let started = Instant::now();
+    assert!(!reads_payload_get(&mut socket, spent));
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "an expired budget still waited: {:?}",
+        started.elapsed()
+    );
+    socket
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut leftover = [0u8; 64];
+    let seen = socket.read(&mut leftover).unwrap();
+    assert_eq!(&leftover[..seen], &head[..], "a read ran after the budget");
+
+    // 2. The read that is allowed to finish: the head is already on the wire when
+    //    the reader starts, so it lands well inside the cutoff and counts.
+    let mut quick = std::net::TcpStream::connect(address).unwrap();
+    quick.write_all(head).unwrap();
+    let mut socket = listener.accept().unwrap().0;
+    assert!(reads_payload_get(
+        &mut socket,
+        Instant::now() + Duration::from_millis(150)
+    ));
+
+    // 3. A terminator that only arrives after the cutoff: the partial head is the
+    //    reader's final answer, no second read starts, and the terminator is still
+    //    on the socket to prove it stopped there.
+    let mut dribble = std::net::TcpStream::connect(address).unwrap();
+    dribble
+        .write_all(b"GET /payload HTTP/1.1\r\nhost: x\r\n")
+        .unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        let _ = dribble.write_all(b"\r\n");
+    });
+    let mut socket = listener.accept().unwrap().0;
+    let started = Instant::now();
+    assert!(
+        !reads_payload_get(&mut socket, started + Duration::from_millis(40)),
+        "a head completed after the cutoff must not count"
+    );
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut remainder = [0u8; 16];
+    let seen = socket.read(&mut remainder).unwrap();
+    assert_eq!(
+        &remainder[..seen],
+        b"\r\n",
+        "the reader started another read and consumed the late terminator"
     );
 }
 
