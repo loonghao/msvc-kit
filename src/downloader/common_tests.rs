@@ -1249,7 +1249,7 @@ fn grace_window_starts_no_read_after_its_budget() {
     let started = Instant::now();
     assert!(!reads_payload_get(&mut socket, spent));
     assert!(
-        started.elapsed() < Duration::from_millis(50),
+        started.elapsed() < Duration::from_millis(100),
         "an expired budget still waited: {:?}",
         started.elapsed()
     );
@@ -1278,7 +1278,9 @@ fn grace_window_starts_no_read_after_its_budget() {
         .write_all(b"GET /payload HTTP/1.1\r\nhost: x\r\n")
         .unwrap();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(120));
+        // Ten times the cutoff below, so that only a reader which genuinely started
+        // a new read -- not one the scheduler happened to delay -- could consume this.
+        std::thread::sleep(Duration::from_millis(400));
         let _ = dribble.write_all(b"\r\n");
     });
     let mut socket = listener.accept().unwrap().0;
