@@ -852,6 +852,77 @@ fn reads_payload_get(socket: &mut std::net::TcpStream, deadline: std::time::Inst
 const REFUSED: &str =
     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
+/// The refetch test's scripted serving loop: hand out `bodies` in order, one per
+/// connection that delivered a complete, recognised `GET /payload` request head.
+///
+/// This is the same evidence the grace window uses, so both halves of the in-test
+/// server count requests rather than connections or bytes. A connection that sends
+/// nothing, closes early, stops short of the head terminator, or asks for something
+/// else is ignored: it does not raise `counter`, does not advance `served`, does not
+/// consume a scripted body, and gets no response. `bodies[served]` is only read
+/// after a recognised head, so an invalid connection cannot shift the responses the
+/// real requests receive.
+///
+/// Time bounds stay two-layered as before. `first_request` covers the cold start
+/// (tempdir, index DB, download lock) and `between_requests` restarts only once a
+/// response was served, so ignoring a connection never buys the loop more time.
+/// Each accepted connection is additionally capped at `read_cap` *and* at whatever
+/// is left of the current stage deadline: `reads_payload_get` spends that budget on
+/// the connection rather than on each read, and starts no read once it is gone.
+/// Both are logical bounds -- see `reads_payload_get` on what a socket timeout can
+/// and cannot promise.
+///
+/// Panics with the observed count if the stage deadline expires before every body
+/// was served, which is the failure the refetch test exists to report.
+fn serve_scripted_bodies(
+    listener: &std::net::TcpListener,
+    counter: &std::sync::atomic::AtomicUsize,
+    bodies: &[&str],
+    first_request: std::time::Duration,
+    between_requests: std::time::Duration,
+    read_cap: std::time::Duration,
+) {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let mut deadline = Instant::now() + first_request;
+    let mut served = 0usize;
+    while served < bodies.len() {
+        match listener.accept() {
+            Ok((mut socket, _)) => {
+                // A connection must not outlive the stage it was accepted in, and it
+                // does not get the full cap when less than that is left of it.
+                let left = deadline.saturating_duration_since(Instant::now());
+                let budget_end = Instant::now() + std::cmp::min(read_cap, left);
+                if reads_payload_get(&mut socket, budget_end) {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let body = bodies[served];
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                    served += 1;
+                    deadline = Instant::now() + between_requests;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "expected {} requests, got {} before the deadline",
+                    bodies.len(),
+                    served
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("retry server accept failed: {error}"),
+        }
+    }
+}
+
 /// The refetch test's grace window: keep accepting until `accept_window` elapses
 /// and count only the connections that delivered a complete `GET /payload` head,
 /// answering those with [`REFUSED`].
@@ -913,10 +984,10 @@ fn count_extra_requests(
 
 #[tokio::test]
 async fn a_corrupted_first_transfer_is_refetched_and_succeeds() {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tracing::instrument::WithSubscriber;
 
     #[derive(Clone)]
@@ -957,52 +1028,21 @@ async fn a_corrupted_first_transfer_is_refetched_and_succeeds() {
         // First response carries a body whose digest cannot match; the retry
         // must issue a fresh request instead of reusing those bytes.
         let bodies = ["corrupted in flight", "correct"];
-        // Progress deadline rather than one fixed budget: 30 s to reach the
-        // first request (tempdir, index DB, download lock), then 15 s after
-        // each served response, which still dwarfs the production 1 s backoff.
-        let first_request = Duration::from_secs(30);
-        let between_requests = Duration::from_secs(15);
-        let mut deadline = Instant::now() + first_request;
-        // Non-blocking accept with a deadline: if the downloader never
-        // refetches, fail with the observed request count instead of blocking
-        // forever in `join`.
+        // Non-blocking accept with a deadline: if the downloader never refetches,
+        // fail with the observed request count instead of blocking forever in
+        // `join`. Progress deadlines rather than one fixed budget -- 30 s to reach
+        // the first request (tempdir, index DB, download lock), then 15 s after
+        // each served response, which still dwarfs the production 1 s backoff --
+        // and a 10 s cap per connection, the value this loop read with before.
         listener.set_nonblocking(true).unwrap();
-        let mut served = 0usize;
-        while served < bodies.len() {
-            match listener.accept() {
-                Ok((mut socket, _)) => {
-                    // A non-blocking listener can yield non-blocking sockets on
-                    // some platforms; the HTTP exchange below must block.
-                    socket.set_nonblocking(false).unwrap();
-                    socket
-                        .set_read_timeout(Some(Duration::from_secs(10)))
-                        .unwrap();
-                    let mut request = [0u8; 4096];
-                    let received = socket.read(&mut request).unwrap();
-                    assert!(received > 0, "Retry server received an empty HTTP request");
-                    requests_for_worker.fetch_add(1, Ordering::SeqCst);
-                    write!(
-                        socket,
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        bodies[served].len(),
-                        bodies[served]
-                    )
-                    .unwrap();
-                    served += 1;
-                    deadline = Instant::now() + between_requests;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "expected {} requests, got {} before the deadline",
-                        bodies.len(),
-                        served
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("retry server accept failed: {error}"),
-            }
-        }
+        serve_scripted_bodies(
+            &listener,
+            &requests_for_worker,
+            &bodies,
+            Duration::from_secs(30),
+            Duration::from_secs(15),
+            Duration::from_secs(10),
+        );
         // Grace window: keep accepting for a moment after the second response.
         // Without it a third request would vanish into a refused connection and
         // the count below could not observe it. The window gates accepts only; each
@@ -1052,6 +1092,94 @@ async fn a_corrupted_first_transfer_is_refetched_and_succeeds() {
     assert!(
         log.contains(&expected_warning),
         "the refetch warning must be captured: {log}"
+    );
+}
+
+/// The scripted serving loop and the grace window now agree on what a request is,
+/// so a connection that asks for something else is ignored: not counted, not
+/// answered, and -- the point -- it does not consume a scripted body, leaving the
+/// requests that follow with the responses they were promised.
+///
+/// Synchronisation is by bytes rather than by the clock: the server closes a
+/// connection as soon as it has judged it, so seeing EOF on the unrecognised client
+/// proves the loop already moved past it. Every read here is bounded by a socket
+/// timeout, so a server that stops judging connections fails the test instead of
+/// hanging it.
+#[test]
+fn main_serving_loop_ignores_connections_that_ask_for_nothing() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    // The mode the refetch test puts the listener in.
+    listener.set_nonblocking(true).unwrap();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let server_counter = counter.clone();
+    let server = std::thread::spawn(move || {
+        serve_scripted_bodies(
+            &listener,
+            &server_counter,
+            &["corrupted in flight", "correct"],
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            Duration::from_millis(300),
+        )
+    });
+
+    // 1. A well-formed head for the wrong resource. Reading it to EOF is what times
+    //    the next step, and the empty result is the proof it was served nothing.
+    let mut wrong = std::net::TcpStream::connect(address).unwrap();
+    wrong
+        .write_all(b"GET /wrong HTTP/1.1\r\nhost: x\r\n\r\n")
+        .unwrap();
+    wrong
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut refused = String::new();
+    wrong
+        .read_to_string(&mut refused)
+        .expect("the server never judged the connection");
+    assert!(
+        refused.is_empty(),
+        "an unrecognised request must not be served: {refused:?}"
+    );
+
+    // 2. The first real request has to get the FIRST scripted body, which is only
+    //    true if the ignored connection left `served` where it was.
+    let mut first = std::net::TcpStream::connect(address).unwrap();
+    first
+        .write_all(b"GET /payload HTTP/1.1\r\nhost: x\r\n\r\n")
+        .unwrap();
+    first
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut got = String::new();
+    first.read_to_string(&mut got).unwrap();
+    assert!(got.ends_with("corrupted in flight"), "{got:?}");
+
+    // 3. The second real request gets the second body. `HTTP/1.0` here as well, so
+    //    the loop is shown to accept both versions it claims to.
+    let mut second = std::net::TcpStream::connect(address).unwrap();
+    second
+        .write_all(b"GET /payload HTTP/1.0\r\nhost: x\r\n\r\n")
+        .unwrap();
+    second
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut got = String::new();
+    second.read_to_string(&mut got).unwrap();
+    assert!(got.ends_with("correct"), "{got:?}");
+
+    // Joining the server thread is what makes the count final before it is read; the
+    // loop cannot outlive its own stage deadlines, so this join is bounded.
+    server.join().unwrap();
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        2,
+        "three connections arrived, two of them requests"
     );
 }
 
